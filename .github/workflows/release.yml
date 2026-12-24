@@ -70,24 +70,25 @@ jobs:
           if-no-files-found: error
 
   test:
-    name: Install (${{ matrix.runner }})
+    name: Install (${{ matrix.image }}, ${{ matrix.runner }})
     needs: package
     runs-on: ${{ matrix.runner }}
     strategy:
+      fail-fast: false
       matrix:
-        include:
-          - runner: ubuntu-latest
-            images: deb=debian:stable-slim deb=ubuntu:latest rpm=fedora:latest pacman=archlinux:base
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        image: ["deb=debian:stable-slim", "deb=ubuntu:latest", "rpm=fedora:latest", "pacman=archlinux:base"]
+        exclude:
           # Arch Linux has no official image for ARM.
           - runner: ubuntu-24.04-arm
-            images: deb=debian:stable-slim deb=ubuntu:latest rpm=fedora:latest
+            image: pacman=archlinux:base
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           name: packages
           path: dist
-      - run: scripts/test-packages.sh dist ${{ matrix.images }}
+      - run: scripts/test-packages.sh dist ${{ matrix.image }}
 
   publish:
     name: Publish

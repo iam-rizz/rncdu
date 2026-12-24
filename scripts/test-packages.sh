@@ -1,5 +1,6 @@
 #!/bin/sh
-# Installs the packages in a directory on several distributions and runs rncdu.
+# Installs the packages in a directory on several distributions and runs rncdu, with
+# the commands from the README. The containers have no network.
 #
 # usage: test-packages.sh DIRECTORY [KIND=IMAGE ...]
 #
@@ -18,8 +19,8 @@ esac
 
 for test in "$@"; do
     case $test in
-        deb=*) install="dpkg -i /dist/*_$deb.deb" remove="dpkg -r rncdu" ;;
-        rpm=*) install="rpm -i /dist/*.$rpm.rpm" remove="rpm -e rncdu" ;;
+        deb=*) install="apt-get install -y /dist/*_$deb.deb" remove="apt-get remove -y rncdu" ;;
+        rpm=*) install="dnf install -y --disablerepo='*' /dist/*.$rpm.rpm" remove="dnf remove -y rncdu" ;;
         pacman=*) install="pacman -U --noconfirm /dist/*-$rpm.pkg.tar.zst" remove="pacman -R --noconfirm rncdu" ;;
         *) echo "test-packages.sh: unknown kind in $test" >&2; exit 2 ;;
     esac

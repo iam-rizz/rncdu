@@ -49,6 +49,8 @@ packages and static binaries for x86-64 and ARM64.
 sha256sum --check --ignore-missing SHA256SUMS
 ```
 
+The packages are not signed yet, so `dnf` warns that it skipped the OpenPGP check.
+
 ### From source
 
 You need [Rust](https://rustup.rs) 1.88 or newer.
