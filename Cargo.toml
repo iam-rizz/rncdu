@@ -9,7 +9,7 @@ repository = "https://github.com/iam-rizz/rncdu"
 readme = "README.md"
 keywords = ["disk-usage", "ncdu", "du", "filesystem", "terminal"]
 categories = ["command-line-utilities", "filesystem"]
-exclude = ["/.github", "/packaging"]
+exclude = ["/.github", "/assets", "/examples", "/packaging"]
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }

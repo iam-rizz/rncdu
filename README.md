@@ -8,19 +8,17 @@ Find out what is filling your disk, from the terminal. rncdu is a disk usage ana
 written in Rust. It is inspired by [ncdu](https://dev.yorhel.nl/ncdu) and reads and
 writes the same export files.
 
-```console
-$ rncdu /usr
-Disk usage:    18.3 GiB
-Apparent size: 17.1 GiB
-Items:         507,640
-```
+![A home directory in rncdu: the largest directories with bars on the left, details of the selected one on the right](assets/screenshot.svg)
 
 > [!NOTE]
-> rncdu is in early development. Scanning, exporting and importing work on Linux today.
-> The interactive interface, macOS and Windows are on the [roadmap](#roadmap).
+> rncdu is in early development and runs on Linux. It cannot delete files yet. That,
+> macOS and Windows are on the [roadmap](#roadmap).
 
 ## Features
 
+- **No waiting.** Browse, sort and filter while the scan is still running.
+- **Details at a glance.** On wide terminals, a panel shows the largest items inside the
+  selected directory without opening it.
 - **Parallel by default.** One worker per CPU reads directories. Half a million files
   take about 0.12 seconds once the disk cache is warm.
 - **Totals you can trust.** The test suite checks the results against `du` and `ncdu`.
@@ -28,7 +26,8 @@ Items:         507,640
 - **Works with ncdu.** Scan on a server with either tool, then open the result with the
   other one.
 - **Handles awkward files.** Names that are not valid UTF-8, sparse files, symlink loops
-  and paths beyond `PATH_MAX` are all covered by tests.
+  and paths beyond `PATH_MAX` are all covered by tests. Names cannot send commands to
+  your terminal.
 - **One static binary.** The release builds have no runtime dependencies.
 
 ## Installation
@@ -104,12 +103,39 @@ rncdu -o usage.json ~                    # save a scan
 rncdu -f usage.json                      # load a scan made by rncdu or ncdu
 ```
 
-Scan a server and browse the result locally with ncdu:
+Scan a server and browse the result locally:
 
 ```sh
 ssh server rncdu -x -o - / > server.json
-ncdu -f server.json
+rncdu -f server.json
 ```
+
+When the output is not a terminal, rncdu prints a summary instead of opening the
+interface:
+
+```console
+$ rncdu /usr | cat
+Disk usage:    18.3 GiB
+Apparent size: 17.1 GiB
+Items:         507,640
+```
+
+### Keys
+
+| Key | Action |
+|---|---|
+| `↑` `↓` or `k` `j`, `PgUp` `PgDn`, `Home` `End` | Move |
+| `Enter`, `→` or `l` | Open the directory |
+| `←`, `Backspace` or `h` | Go back up |
+| `s` `n` `C` `M` | Sort by size, name, item count or time; again to reverse |
+| `a` | Switch between disk usage and apparent size |
+| `/` | Filter by name; `Esc` shows everything again |
+| `i` | Show or hide the details |
+| `?` | Help, including the meaning of the marks beside the sizes |
+| `q` | Quit |
+
+With the mouse, click an item to select it and click it again to open it. The wheel
+scrolls.
 
 ### Options
 
@@ -121,6 +147,10 @@ ncdu -f server.json
 | `-t`, `--threads <N>` | Number of scan threads, one per CPU by default |
 | `-o <FILE>` | Export to a file, or to standard output with `-` |
 | `-f <FILE>` | Import a file, or standard input with `-` |
+| `--apparent-size` | Start with apparent sizes instead of disk usage |
+| `--theme <THEME>` | `dark` (default), `light` or `mono`; `NO_COLOR` also selects `mono` |
+| `--ascii` | Draw lines and bars with ASCII characters |
+| `--no-mouse` | Leave the mouse to the terminal, for example to select text |
 
 ### Exclude patterns
 
@@ -135,9 +165,10 @@ ncdu -f server.json
 
 ## Compared with ncdu
 
-ncdu is mature and does far more than rncdu does today. If you need an interactive tool
-right now, use ncdu. These are the differences in what both can do:
+ncdu is mature and runs on more systems. It can also delete files, refresh a directory and
+open a shell, which rncdu cannot do yet. In what both can do, these are the differences:
 
+- rncdu shows results while it scans. ncdu shows them when the scan is complete.
 - rncdu scans with one thread per CPU. ncdu uses a single thread unless you pass `-t`.
 - rncdu leaves out kernel filesystems by default. ncdu includes them.
 - rncdu needs almost twice the memory per item.
@@ -165,7 +196,7 @@ Core i5-11500 with btrfs. rncdu is the static musl build. Reproduce it with
 
 - [x] Parallel scan, totals, export and import on Linux
 - [x] Signed package repositories for apt, dnf and pacman
-- [ ] Interactive interface: browse while scanning, detail panel, sorting, filtering,
+- [x] Interactive interface: browse while scanning, detail panel, sorting, filtering,
       themes and mouse support
 - [ ] Deleting files and rescanning directories
 - [ ] macOS and Windows support

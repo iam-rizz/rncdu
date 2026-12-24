@@ -9,9 +9,27 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- Interactive interface. It opens when the output is a terminal, and results can be
+  browsed while the scan is still running.
+  - Sort by size, name, item count or time, and filter by name.
+  - A panel with details and the largest items inside the selected directory.
+  - Mouse support, which `--no-mouse` turns off.
+  - `--theme` for dark, light and colorless terminals, and `--ascii` for terminals
+    without line drawing characters. `NO_COLOR` is respected.
+  - `--apparent-size` to start with apparent sizes.
 - Signed package repositories for apt, dnf and pacman at
   <https://iam-rizz.github.io/rncdu>.
 - rncdu is on [crates.io](https://crates.io/crates/rncdu): `cargo install --locked rncdu`.
+
+### Changed
+
+- `rncdu` in a terminal opens the interface instead of printing a summary. The summary
+  is still printed when the output goes to a pipe or a file.
+
+### Fixed
+
+- If a scan thread fails unexpectedly, rncdu ends with an error instead of showing
+  incomplete totals.
 
 ## [0.1.0] - 2026-12-25
 
