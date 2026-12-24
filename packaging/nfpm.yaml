@@ -11,8 +11,9 @@ priority: optional
 maintainer: iam-rizz <rizky@zxc.co.id>
 description: |
   Fast disk usage analyzer for the terminal, compatible with ncdu
-  Scans directories in parallel, prints totals that match du, and reads and
-  writes the export files of ncdu.
+  Scans directories in parallel and shows what takes up space in an interactive
+  interface, while the scan is still running. Reads and writes the export files
+  of ncdu.
 homepage: https://github.com/iam-rizz/rncdu
 license: MIT
 archlinux:
