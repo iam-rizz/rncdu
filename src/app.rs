@@ -202,6 +202,11 @@ impl App {
                         .set_message(format!("Cannot scan again: {}{hint}", reason(&err)));
                 }
             }
+            Action::ScanAbove => {
+                if let Err(err) = self.scan_above() {
+                    self.ui.set_message(format!("Cannot go up: {err}"));
+                }
+            }
             Action::Delete(id) => self.delete(id),
             Action::Stop => {
                 if let Some(deleting) = &self.deletion {
@@ -252,6 +257,24 @@ impl App {
         self.tree.clear(dir, &scan.root);
         let dir = self.tidy(dir);
         self.scan = Some(Running::new(scan, dir));
+        Ok(())
+    }
+
+    /// Adds the directory above the root. What is known already stays as it is, only the
+    /// rest is scanned.
+    fn scan_above(&mut self) -> Result<(), String> {
+        let Some(settings) = self.settings.as_ref().filter(|_| self.is_idle()) else {
+            return Ok(());
+        };
+        let root = self.tree.root();
+        let path = self.tree.path(root);
+        let scan = scan::scan_above(Path::new(&name_to_os(&path)), settings)
+            .map_err(|err| reason(&err))?;
+        let old = self.tree.add_above(&scan.root);
+        if let Some(old) = old.map_err(|err| err.to_string())? {
+            self.ui.moved_below(&self.tree, old);
+            self.scan = Some(Running::new(scan, root));
+        }
         Ok(())
     }
 

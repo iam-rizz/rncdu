@@ -422,7 +422,7 @@ fn mouse() {
     screen.click(10, 3);
     assert!(screen.lines()[0].contains("/Documents/videos"));
     // Outside the list, and below its last row.
-    screen.click(10, 0);
+    screen.click(10, 1);
     screen.click(10, 9);
     assert_eq!(screen.selected(), "data");
 
@@ -542,6 +542,13 @@ fn mono_uses_no_colors() {
     for cell in &screen.terminal.backend().buffer().content {
         assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
     }
+}
+
+fn child_of(tree: &Tree, dir: NodeId, name: &str) -> NodeId {
+    let mut children = tree.children(dir);
+    children
+        .find(|&id| tree.item(id).name == name.as_bytes())
+        .unwrap()
 }
 
 /// Opens the question for the item whose name contains `name`.
@@ -897,4 +904,145 @@ fn the_selection_survives_a_rescan() {
     }
     screen.draw();
     assert_eq!(screen.selected(), "backup");
+}
+
+#[test]
+fn going_back_and_forth_keeps_the_place() {
+    let mut tree = demo();
+    let videos = child(&tree, "videos");
+    for n in 0..30 {
+        let name = format!("clip-{n:02}");
+        let clip = tree.add(videos, name.as_bytes(), &dir(HOUR)).unwrap();
+        tree.add(clip, b"part", &meta(Kind::File, GIB - n * MIB, HOUR))
+            .unwrap();
+    }
+    let mut screen = Screen::new(tree, look(ThemeName::Dark), 80, 14);
+    screen.press(KeyCode::Char('/'));
+    screen.type_text("videos");
+    screen.press(KeyCode::Enter);
+    screen.press(KeyCode::Enter);
+    screen.press(KeyCode::PageDown);
+    screen.press(KeyCode::PageDown);
+    screen.press(KeyCode::Up);
+    let (inside, clip) = (screen.text(), screen.selected());
+
+    screen.press(KeyCode::Right);
+    assert_eq!(screen.selected(), "part");
+    screen.press(KeyCode::Left);
+    assert_eq!(screen.text(), inside, "the very same rows");
+    screen.press(KeyCode::Left);
+    assert_eq!(screen.selected(), "videos/");
+    screen.press(KeyCode::Down);
+    screen.press(KeyCode::Up);
+    screen.press(KeyCode::Right);
+    assert_eq!(screen.text(), inside);
+
+    // The place is kept for the item, not for the row.
+    let videos = child(&screen.tree, "videos");
+    let first = child_of(&screen.tree, videos, "clip-00");
+    screen.press(KeyCode::Left);
+    screen.tree.remove(first);
+    let moved = screen.tree.compact();
+    screen.ui.relocate(&screen.tree, &moved);
+    screen.press(KeyCode::Right);
+    assert_eq!(screen.selected(), clip);
+}
+
+#[test]
+fn leaving_the_first_directory_takes_two_keys() {
+    let hint = "The scan started here. Go up again to add /home/me";
+    for key in [KeyCode::Left, KeyCode::Backspace, KeyCode::Char('h')] {
+        let mut screen = Screen::sized(80, 14);
+        assert_eq!(screen.press(key), Action::Continue);
+        assert!(screen.text().contains(hint), "{}", screen.text());
+        assert_eq!(screen.press(key), Action::ScanAbove);
+    }
+
+    // Only right after one another.
+    let mut screen = Screen::sized(80, 14);
+    screen.press(KeyCode::Left);
+    screen.press(KeyCode::Down);
+    assert_eq!(screen.press(KeyCode::Left), Action::Continue);
+    screen.press(KeyCode::Down);
+    screen.press(KeyCode::Up);
+    screen.press(KeyCode::Right);
+    assert_eq!(
+        screen.press(KeyCode::Left),
+        Action::Continue,
+        "from projects"
+    );
+    assert!(!screen.text().contains(hint));
+    assert_eq!(screen.press(KeyCode::Left), Action::Continue, "asks first");
+    assert!(screen.text().contains(hint));
+
+    let mut scanning = Screen::sized(80, 14);
+    scanning.ui.set_progress(Some(Progress::default()));
+    scanning.press(KeyCode::Left);
+    assert_eq!(scanning.press(KeyCode::Left), Action::Continue);
+    assert!(scanning.text().contains("wait until the scan"));
+
+    let mut imported = Screen::sized(80, 14);
+    imported.ui.set_imported();
+    imported.press(KeyCode::Left);
+    assert_eq!(imported.press(KeyCode::Left), Action::Continue);
+    assert!(
+        imported
+            .text()
+            .contains("nothing above this in the imported data")
+    );
+    assert!(!imported.lines()[13].contains("up"), "not advertised");
+
+    let top = Tree::new(b"/", &dir(HOUR)).unwrap();
+    let mut top = Screen::new(top, look(ThemeName::Dark), 80, 14);
+    top.press(KeyCode::Left);
+    assert_eq!(top.press(KeyCode::Left), Action::Continue);
+    assert!(top.text().contains("There is nothing above this directory"));
+    assert!(!top.lines()[13].contains("up"));
+}
+
+#[test]
+fn the_view_grows_with_the_tree() {
+    let mut screen = Screen::sized(80, 14);
+    screen.ui.set_scanned(screen.tree.root(), NOW - 300);
+    screen.press(KeyCode::Down);
+    let before = screen.selected();
+    let old = screen.tree.add_above(&dir(HOUR)).unwrap().unwrap();
+    screen.ui.moved_below(&screen.tree, old);
+    screen.draw();
+    assert!(screen.lines()[0].starts_with(" rncdu  /home/me "));
+    assert_eq!(screen.selected(), "Documents/");
+
+    // Other items come in while the cursor stays.
+    let root = screen.tree.root();
+    let big = meta(Kind::File, 500 * GIB, HOUR);
+    screen.tree.add(root, b"big", &big).unwrap();
+    screen.ui.refresh(&screen.tree);
+    screen.draw();
+    assert_eq!(screen.selected(), "Documents/");
+
+    // This was scanned at another time than the rest.
+    screen.ui.set_scanned(root, NOW);
+    screen.press(KeyCode::Char('d'));
+    assert!(screen.text().contains("5 minutes ago"));
+    screen.press(KeyCode::Esc);
+
+    screen.press(KeyCode::Right);
+    assert_eq!(screen.selected(), before);
+}
+
+#[test]
+fn a_click_on_the_path_goes_up() {
+    let mut screen = Screen::sized(80, 14);
+    screen.press(KeyCode::Right);
+    screen.click(20, 0);
+    assert_eq!(screen.selected(), "projects/");
+    let click = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 20,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(screen.event(click.clone()), Action::Continue);
+    assert!(screen.text().contains("Go up again"));
+    assert_eq!(screen.event(click), Action::ScanAbove);
 }

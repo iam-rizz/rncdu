@@ -44,6 +44,18 @@ pub fn rescan(tree: &mut Tree, dir: NodeId, settings: &Settings) {
     }
 }
 
+/// Adds the directory above the root, without scanning the old root again.
+pub fn grow(tree: &mut Tree, settings: &Settings) -> NodeId {
+    let path = tree.path(tree.root());
+    let scan = scan::scan_above(Path::new(&name_to_os(&path)), settings).unwrap();
+    let old = tree.add_above(&scan.root).unwrap().unwrap();
+    let mut ingest = Ingest::new(tree.root());
+    for listing in &scan.listings {
+        ingest.apply(tree, &listing).unwrap();
+    }
+    old
+}
+
 /// Finds an item by its path relative to the root.
 pub fn find<'a>(tree: &'a Tree, path: &str) -> Item<'a> {
     tree.item(find_id(tree, path))

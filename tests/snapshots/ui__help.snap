@@ -4,7 +4,7 @@ expression: screen.text()
 ---
  rncdu  /hom┌ Help ────────────────────────────────────────────────┐B  20 items
 ─ Disk usage│ ↵ l     open the directory                           │t readable ─
- > projects/│ ← h     go back up                                   │███████████
+ > projects/│ ← h     go back up, also with a click on the path    │███████████
    videos/  │ j k     move, also with arrows and PgUp PgDn         │██████▏
    backup/  │ s n     sort by size or name                         │▍
    notes.db │ C M     sort by item count or time                   │

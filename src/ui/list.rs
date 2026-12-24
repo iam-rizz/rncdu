@@ -29,6 +29,14 @@ impl SizeKind {
     }
 }
 
+/// Where the cursor was in a directory.
+#[derive(Clone, Copy, Debug)]
+pub struct Place {
+    pub selected: NodeId,
+    /// Distance from the first visible row.
+    pub row: usize,
+}
+
 pub struct List {
     dir: NodeId,
     rows: Vec<NodeId>,
@@ -114,14 +122,28 @@ impl List {
         self.rows.get(self.cursor).copied()
     }
 
+    /// What `open` needs to come back to the current view.
+    pub fn place(&self) -> Option<Place> {
+        Some(Place {
+            selected: self.selected()?,
+            row: self.cursor - self.offset,
+        })
+    }
+
+    /// Whether the user has moved the cursor.
+    pub fn is_placed(&self) -> bool {
+        self.follow.is_some()
+    }
+
     /// Shows another directory. Call `refresh` afterwards.
-    pub fn open(&mut self, dir: NodeId, select: Option<NodeId>) {
+    pub fn open(&mut self, dir: NodeId, place: Option<Place>) {
         self.dir = dir;
         self.rows.clear();
         self.filter.clear();
-        self.cursor = 0;
+        // `refresh` keeps the distance between these two when it finds the item.
+        self.cursor = place.map_or(0, |place| place.row);
         self.offset = 0;
-        self.follow = select;
+        self.follow = place.map(|place| place.selected);
         self.lost = None;
     }
 

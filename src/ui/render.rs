@@ -624,6 +624,10 @@ impl<'a> View<'a> {
         match key {
             "d" => !self.ui.imported && !self.ui.read_only,
             "r" => !self.ui.imported,
+            _ if key == self.symbols.left => {
+                self.tree.parent(self.ui.list.dir()).is_some()
+                    || !self.ui.imported && self.tree.path_above().is_some()
+            }
             _ => true,
         }
     }
@@ -822,7 +826,7 @@ impl<'a> View<'a> {
         let up = format!("{left} h");
         let keys: [(&str, &str); 13] = [
             (&open, "open the directory"),
-            (&up, "go back up"),
+            (&up, "go back up, also with a click on the path"),
             ("j k", "move, also with arrows and PgUp PgDn"),
             ("s n", "sort by size or name"),
             ("C M", "sort by item count or time"),

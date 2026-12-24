@@ -3,7 +3,9 @@
 
 mod common;
 
-use common::{assert_same, exclude, find, find_id, rescan, scan, scan_with, scan_with_settings};
+use common::{
+    assert_same, exclude, find, find_id, grow, rescan, scan, scan_with, scan_with_settings,
+};
 use rncdu::exclude::Exclude;
 use rncdu::scan::{self, ScanOptions};
 use rncdu::tree::Flags;
@@ -100,4 +102,66 @@ fn a_directory_that_is_gone_is_an_error() {
     // Links are not followed, not even to a directory.
     symlink("other", tmp.path().join("a")).unwrap();
     assert_eq!(error(&settings), ErrorKind::NotADirectory);
+}
+
+#[test]
+fn growing_upwards_gives_the_same_result_as_a_full_scan() {
+    let tmp = fixture();
+    fs::write(tmp.path().join("skip.tmp"), "x").unwrap();
+    // Only the one right above is known already, not everything with that name.
+    fs::create_dir_all(tmp.path().join("other/b/c")).unwrap();
+    fs::write(tmp.path().join("other/b/c/file"), "x").unwrap();
+    let options = || exclude(&["*.tmp"]);
+    let (mut tree, settings) = scan_with_settings(&tmp.path().join("a/b/c"), options());
+    for above in ["a/b", "a", ""] {
+        grow(&mut tree, &settings);
+        assert_same(&tree, &scan_with(&tmp.path().join(above), options()));
+    }
+    let dir = find_id(&tree, "a/b");
+    rescan(&mut tree, dir, &settings);
+    tree.compact();
+    assert_same(&tree, &scan_with(tmp.path(), options()));
+}
+
+/// The directory is not even read again.
+#[test]
+fn growing_upwards_keeps_what_is_known() {
+    let tmp = fixture();
+    let (mut tree, settings) = scan_with_settings(&tmp.path().join("a"), ScanOptions::default());
+    let big = find_id(&tree, "big");
+    fs::remove_file(tmp.path().join("a/big")).unwrap();
+    grow(&mut tree, &settings);
+    assert_eq!(find_id(&tree, "a/big"), big);
+    assert_eq!(find(&tree, "other/link").name, b"link");
+}
+
+#[test]
+fn growing_upwards_has_limits() {
+    let above = |path: &str, options| {
+        let (_, settings) = scan_with_settings(Path::new(path), options);
+        scan::scan_above(Path::new(path), &settings)
+            .err()
+            .map(|err| err.kind())
+    };
+    let top = ScanOptions {
+        exclude: Exclude::new(&["/*"]).unwrap(),
+        ..ScanOptions::default()
+    };
+    assert_eq!(above("/", top), Some(ErrorKind::NotFound));
+    let one_file_system = ScanOptions {
+        one_file_system: true,
+        ..ScanOptions::default()
+    };
+    let tmp = fixture();
+    let inside = tmp.path().join("a").canonicalize().unwrap();
+    assert_eq!(above(inside.to_str().unwrap(), one_file_system), None);
+    let one_file_system = ScanOptions {
+        one_file_system: true,
+        exclude: Exclude::new(&["/proc/*"]).unwrap(),
+        ..ScanOptions::default()
+    };
+    assert_eq!(
+        above("/proc", one_file_system),
+        Some(ErrorKind::CrossesDevices)
+    );
 }

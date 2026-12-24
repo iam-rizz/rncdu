@@ -327,3 +327,28 @@ fn quitting_stops_a_deletion() {
     thread::sleep(Duration::from_millis(50));
     assert_eq!(fs::read_dir(&many).map_or(0, |dir| dir.count()), left);
 }
+
+#[test]
+fn goes_above_the_first_directory_and_back() {
+    let tmp = fixture();
+    fs::write(tmp.path().join("beside.txt"), vec![1; 9000]).unwrap();
+    let mut session = Session::start(&["data/aaaa"], tmp.path());
+    session.wait_for("movie.mkv");
+    session.press("h");
+    session.wait_for("again");
+    session.clear();
+    session.press("h");
+    session.wait_for("aaaa/");
+    assert!(!session.output().contains("beside"));
+
+    // The scan may still be running, but not for long.
+    while !session.output().contains("beside.txt") {
+        session.press("h");
+        thread::sleep(Duration::from_millis(5));
+    }
+    session.clear();
+    session.press("\r\r");
+    session.wait_for("movie.mkv");
+    session.press("q");
+    assert!(session.exit().success());
+}

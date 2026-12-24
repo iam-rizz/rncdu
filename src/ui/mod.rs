@@ -8,7 +8,7 @@ pub mod theme;
 
 use crate::tree::{Kind, Moved, NodeId, Tree};
 use dialog::Dialog;
-use list::{List, SizeKind, SortKey};
+use list::{List, Place, SizeKind, SortKey};
 use ratatui::Frame;
 use ratatui::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -39,6 +39,8 @@ pub enum Action {
     Quit,
     /// Scan the current directory again.
     Rescan,
+    /// Scan the directory above the root as well.
+    ScanAbove,
     /// Delete an item. The user has confirmed it.
     Delete(NodeId),
     /// Stop deleting.
@@ -71,6 +73,11 @@ pub struct Ui {
     read_only: bool,
     /// When each directory was scanned. Applies to everything inside, too.
     scans: HashMap<NodeId, i64>,
+    /// Where the cursor was in the directories that were open before.
+    places: HashMap<NodeId, Place>,
+    /// The last key asked to leave the root. Once more, and the directory above is
+    /// scanned.
+    leaving: bool,
     progress: Option<Progress>,
     /// Shown until the next key.
     message: Option<String>,
@@ -95,6 +102,8 @@ impl Ui {
             imported: false,
             read_only: false,
             scans: HashMap::new(),
+            places: HashMap::new(),
+            leaving: false,
             progress: None,
             message: None,
             editing: false,
@@ -186,6 +195,22 @@ impl Ui {
         }
     }
 
+    /// Call after `Tree::add_above`, with the new id of the old root.
+    pub fn moved_below(&mut self, tree: &Tree, old: NodeId) {
+        let root = tree.root();
+        if let Some(time) = self.scans.remove(&root) {
+            self.scans.insert(old, time);
+        }
+        if self.list.dir() == root {
+            // Everything that was listed is in the old root now.
+            self.remember();
+            if let Some(place) = self.places.remove(&root) {
+                self.places.insert(old, place);
+            }
+            self.show_above(tree, root, old);
+        }
+    }
+
     /// Call before `id` is removed from the tree.
     pub fn forget(&mut self, id: NodeId) {
         self.list.forget(id);
@@ -197,6 +222,13 @@ impl Ui {
         let scans = self.scans.iter();
         self.scans = scans
             .filter_map(|(&dir, &time)| Some((moved.get(dir)?, time)))
+            .collect();
+        let places = self.places.iter();
+        self.places = places
+            .filter_map(|(&dir, &place)| {
+                let selected = moved.get(place.selected)?;
+                Some((moved.get(dir)?, Place { selected, ..place }))
+            })
             .collect();
         self.refresh(tree);
     }
@@ -242,6 +274,7 @@ impl Ui {
             };
         }
         self.message = None;
+        let leaving = std::mem::take(&mut self.leaving);
         if self.dialog.is_some() {
             return self.dialog_key(key.code);
         }
@@ -257,7 +290,9 @@ impl Ui {
             KeyCode::Char('k') => self.list.move_by(-1),
             KeyCode::Char('j') => self.list.move_by(1),
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.enter(tree),
-            KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') => self.leave(tree),
+            KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') => {
+                return self.leave(tree, leaving);
+            }
             KeyCode::Char('s') => self.sort(tree, SortKey::Size),
             KeyCode::Char('n') => self.sort(tree, SortKey::Name),
             KeyCode::Char('C') => self.sort(tree, SortKey::Items),
@@ -317,17 +352,62 @@ impl Ui {
         };
         let item = tree.item(id);
         if item.kind == Kind::Dir && !item.flags.is_uncounted() {
-            self.list.open(id, None);
+            // Coming back leads here, even if the cursor was never moved.
+            if let Some(place) = self.list.place() {
+                self.places.insert(self.list.dir(), place);
+            }
+            self.list.open(id, self.places.get(&id).copied());
             self.list.refresh(tree);
         }
     }
 
-    fn leave(&mut self, tree: &Tree) {
+    /// Remembers the cursor of the current directory. As long as the user has not moved
+    /// it, there is nothing to come back to but the first row.
+    fn remember(&mut self) {
+        let place = self.list.place().filter(|_| self.list.is_placed());
+        match place {
+            Some(place) => self.places.insert(self.list.dir(), place),
+            None => self.places.remove(&self.list.dir()),
+        };
+    }
+
+    /// Goes to the directory above. `again` means that the last key asked for that, too.
+    fn leave(&mut self, tree: &Tree, again: bool) -> Action {
         let dir = self.list.dir();
         if let Some(parent) = tree.parent(dir) {
-            self.list.open(parent, Some(dir));
-            self.list.refresh(tree);
+            self.remember();
+            self.show_above(tree, parent, dir);
+            return Action::Continue;
         }
+        let message = if self.imported {
+            "There is nothing above this in the imported data".to_owned()
+        } else if let Some(above) = tree.path_above() {
+            if self.progress.is_some() {
+                "Please wait until the scan is complete".to_owned()
+            } else if again {
+                return Action::ScanAbove;
+            } else {
+                self.leaving = true;
+                let above = text::clean(above, self.look.ascii_names);
+                format!("The scan started here. Go up again to add {above}")
+            }
+        } else {
+            "There is nothing above this directory".to_owned()
+        };
+        self.set_message(message);
+        Action::Continue
+    }
+
+    /// Lists `parent` with the cursor on `child`.
+    fn show_above(&mut self, tree: &Tree, parent: NodeId, child: NodeId) {
+        let place = self.places.get(&parent).copied();
+        let place = place.filter(|place| place.selected == child);
+        let first = Place {
+            selected: child,
+            row: 0,
+        };
+        self.list.open(parent, Some(place.unwrap_or(first)));
+        self.list.refresh(tree);
     }
 
     fn rescan(&mut self) -> Action {
@@ -351,6 +431,12 @@ impl Ui {
             };
         }
         match mouse.kind {
+            // The line with the path.
+            MouseEventKind::Down(MouseButton::Left) if at.y == 0 && self.list_area.y > 0 => {
+                let again = std::mem::take(&mut self.leaving);
+                self.message = None;
+                return self.leave(tree, again);
+            }
             MouseEventKind::ScrollUp => self.list.scroll(-WHEEL_ROWS),
             MouseEventKind::ScrollDown => self.list.scroll(WHEEL_ROWS),
             MouseEventKind::Down(MouseButton::Left)

@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use rncdu::tree::{Flags, Kind, Meta, NodeId, Tree};
-use rncdu::ui::list::{List, SizeKind, SortKey};
+use rncdu::ui::list::{List, Place, SizeKind, SortKey};
 
 fn file(disk: u64) -> Meta {
     Meta {
@@ -242,7 +242,11 @@ fn opening_a_directory_starts_over() {
     assert_eq!(names(&list, &tree), ["inside"]);
     assert_eq!(list.filter(), "");
 
-    list.open(tree.root(), Some(dir));
+    let place = Place {
+        selected: dir,
+        row: 0,
+    };
+    list.open(tree.root(), Some(place));
     list.refresh(&tree);
     assert_eq!(selected(&list, &tree), "dir");
 }
