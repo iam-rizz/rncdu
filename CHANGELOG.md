@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-25
+
+The interactive interface is here. Deleting files is not possible yet.
+
 ### Added
 
 - Interactive interface. It opens when the output is a terminal, and results can be
@@ -53,5 +57,6 @@ no interactive interface yet.
 - Packages for apt, dnf and pacman, and static binaries, for x86-64 and ARM64.
 - Benchmark script that compares speed and memory use with ncdu.
 
-[Unreleased]: https://github.com/iam-rizz/rncdu/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/iam-rizz/rncdu/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/iam-rizz/rncdu/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/iam-rizz/rncdu/releases/tag/v0.1.0
