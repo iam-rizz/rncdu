@@ -1,5 +1,6 @@
 pub mod app;
 pub mod cli;
+pub mod delete;
 pub mod exclude;
 pub mod export;
 pub mod format;

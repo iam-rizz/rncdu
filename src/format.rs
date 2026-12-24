@@ -51,3 +51,10 @@ pub fn ago(now: i64, then: i64) -> String {
     let plural = if amount == 1 { "" } else { "s" };
     format!("{amount} {unit}{plural} ago")
 }
+
+/// The reason for an error in words, without the number that the system uses for it.
+pub fn reason(err: &std::io::Error) -> String {
+    let text = err.to_string();
+    let end = text.find(" (os error").unwrap_or(text.len());
+    text[..end].to_owned()
+}
