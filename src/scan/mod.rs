@@ -1,0 +1,285 @@
+//! Parallel directory scan.
+//!
+//! Workers read directories and send `Listing`s through a bounded channel. The
+//! receiver owns the tree and applies them with `Ingest`.
+
+mod ingest;
+mod queue;
+
+pub use ingest::Ingest;
+
+use crate::exclude::Exclude;
+use crate::platform;
+use crate::tree::{Flags, Kind, Meta, Tree, TreeError};
+use crossbeam_channel::{Receiver, Sender, bounded};
+use queue::Queue;
+use std::io;
+use std::num::NonZeroUsize;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+
+/// Entries per message. Keeps huge directories from arriving as one lump.
+const CHUNK: usize = 1024;
+/// Messages waiting for the receiver before workers pause.
+const BACKLOG: usize = 256;
+
+/// Identifies a directory whose contents are still to come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Ticket(u64);
+
+impl Ticket {
+    const ROOT: Ticket = Ticket(0);
+}
+
+pub struct ScanOptions {
+    pub threads: NonZeroUsize,
+    pub one_file_system: bool,
+    pub include_kernfs: bool,
+    pub exclude: Exclude,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        ScanOptions {
+            threads: thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
+            one_file_system: false,
+            include_kernfs: false,
+            exclude: Exclude::default(),
+        }
+    }
+}
+
+struct Entry {
+    name_end: usize,
+    meta: Meta,
+    /// Set for directories that will be listed later.
+    ticket: Option<Ticket>,
+}
+
+/// Part of the contents of one directory.
+pub struct Listing {
+    dir: Ticket,
+    /// All names back to back, to avoid one allocation per entry.
+    names: Vec<u8>,
+    entries: Vec<Entry>,
+    /// Set if the directory could not be read completely.
+    error: Option<io::Error>,
+    last: bool,
+}
+
+impl Listing {
+    fn new(dir: Ticket) -> Self {
+        Listing {
+            dir,
+            names: Vec::new(),
+            entries: Vec::new(),
+            error: None,
+            last: false,
+        }
+    }
+
+    fn push(&mut self, name: &[u8], meta: Meta, ticket: Option<Ticket>) {
+        self.names.extend_from_slice(name);
+        self.entries.push(Entry {
+            name_end: self.names.len(),
+            meta,
+            ticket,
+        });
+    }
+}
+
+struct Job {
+    path: PathBuf,
+    ticket: Ticket,
+    dev: u64,
+}
+
+struct Shared {
+    options: ScanOptions,
+    root_dev: u64,
+    next_ticket: AtomicU64,
+    queue: Queue<Job>,
+}
+
+/// A running scan. Dropping it stops the workers once they finish the
+/// directory they are reading.
+pub struct Scan {
+    pub root_path: PathBuf,
+    pub root: Meta,
+    /// Disconnects when the scan is complete.
+    pub listings: Receiver<Listing>,
+}
+
+/// Starts scanning `path`. Fails if it is not a readable directory.
+pub fn start(path: &Path, options: ScanOptions) -> io::Result<Scan> {
+    let root_path = path.canonicalize()?;
+    let root = platform::stat(&root_path)?;
+    if root.kind != Kind::Dir {
+        return Err(io::Error::from(io::ErrorKind::NotADirectory));
+    }
+    // Report an unreadable root right away instead of showing an empty tree.
+    platform::read_dir(&root_path, |_, _| ControlFlow::Break(()))?;
+
+    let (tx, listings) = bounded(BACKLOG);
+    let threads = options.threads.get();
+    let shared = Arc::new(Shared {
+        options,
+        root_dev: root.dev,
+        next_ticket: AtomicU64::new(1),
+        queue: Queue::new(Job {
+            path: root_path.clone(),
+            ticket: Ticket::ROOT,
+            dev: root.dev,
+        }),
+    });
+    for n in 0..threads {
+        let shared = Arc::clone(&shared);
+        let tx = tx.clone();
+        thread::Builder::new()
+            .name(format!("rncdu-scan-{n}"))
+            .spawn(move || shared.work(&tx))?;
+    }
+    Ok(Scan {
+        root_path,
+        root,
+        listings,
+    })
+}
+
+/// Scans `path` to completion. `progress` runs after every message.
+pub fn scan_to_tree(
+    path: &Path,
+    options: ScanOptions,
+    mut progress: impl FnMut(&Tree),
+) -> Result<Tree, ScanError> {
+    let scan = start(path, options)?;
+    let mut tree = Tree::new(&platform::path_to_bytes(&scan.root_path), &scan.root)?;
+    let mut ingest = Ingest::new(&tree);
+    for listing in &scan.listings {
+        ingest.apply(&mut tree, listing)?;
+        progress(&tree);
+    }
+    Ok(tree)
+}
+
+#[derive(Debug)]
+pub enum ScanError {
+    Io(io::Error),
+    Tree(TreeError),
+}
+
+impl std::fmt::Display for ScanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ScanError::Io(err) => err.fmt(f),
+            ScanError::Tree(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ScanError {}
+
+impl From<io::Error> for ScanError {
+    fn from(err: io::Error) -> Self {
+        ScanError::Io(err)
+    }
+}
+
+impl From<TreeError> for ScanError {
+    fn from(err: TreeError) -> Self {
+        ScanError::Tree(err)
+    }
+}
+
+impl Shared {
+    fn work(&self, tx: &Sender<Listing>) {
+        while let Some(job) = self.queue.next() {
+            if self.list(&job, tx).is_break() {
+                self.queue.close();
+            }
+        }
+    }
+
+    fn list(&self, job: &Job, tx: &Sender<Listing>) -> ControlFlow<()> {
+        let mut listing = Listing::new(job.ticket);
+        let mut jobs = Vec::new();
+        let mut closed = false;
+
+        let result = platform::read_dir(&job.path, |name, meta| {
+            let meta = self.classify(job, name, meta);
+            let descend = meta.kind == Kind::Dir && !meta.flags.is_uncounted();
+            let ticket = descend.then(|| Ticket(self.next_ticket.fetch_add(1, Ordering::Relaxed)));
+            if let Some(ticket) = ticket {
+                let path = job.path.join(platform::name_to_os(name));
+                jobs.push(Job {
+                    path,
+                    ticket,
+                    dev: meta.dev,
+                });
+            }
+            listing.push(name, meta, ticket);
+
+            if listing.entries.len() == CHUNK {
+                let full = std::mem::replace(&mut listing, Listing::new(job.ticket));
+                closed = self.deliver(full, &mut jobs, tx).is_break();
+            }
+            if closed {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        if closed {
+            return ControlFlow::Break(());
+        }
+        listing.error = result.err();
+        listing.last = true;
+        self.deliver(listing, &mut jobs, tx)
+    }
+
+    /// Sends the listing before queueing its subdirectories, so that a directory
+    /// always reaches the tree before its contents do.
+    fn deliver(
+        &self,
+        listing: Listing,
+        jobs: &mut Vec<Job>,
+        tx: &Sender<Listing>,
+    ) -> ControlFlow<()> {
+        if tx.send(listing).is_err() {
+            return ControlFlow::Break(());
+        }
+        self.queue.extend(jobs);
+        ControlFlow::Continue(())
+    }
+
+    fn classify(&self, job: &Job, name: &[u8], meta: io::Result<Meta>) -> Meta {
+        let mut meta = meta.unwrap_or_else(|_| {
+            let mut meta = Meta::new(Kind::File);
+            meta.flags.insert(Flags::READ_ERROR);
+            meta
+        });
+        let options = &self.options;
+        let is_dir = meta.kind == Kind::Dir;
+        let name = platform::name_to_os(name);
+        let known = !meta.flags.contains(Flags::READ_ERROR);
+
+        if options
+            .exclude
+            .is_match(&job.path, Path::new(&name), is_dir)
+        {
+            meta.flags = Flags::EXCLUDED;
+        } else if options.one_file_system && known && meta.dev != self.root_dev {
+            meta.flags = Flags::OTHER_FS;
+        } else if is_dir
+            && !options.include_kernfs
+            && meta.dev != job.dev
+            && platform::is_kernfs(&job.path.join(&name))
+        {
+            meta.flags = Flags::KERNFS;
+        }
+        meta
+    }
+}
