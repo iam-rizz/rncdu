@@ -1,0 +1,81 @@
+# Publishes the packages of the latest release as signed repositories for apt, dnf and
+# pacman on GitHub Pages. The release workflow starts it after every release.
+name: Repository
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repository
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq -y --no-install-recommends \
+            apt-utils createrepo-c libarchive-tools makepkg pacman-package-manager rpm
+      - name: Download the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --dir packages
+          cd packages && sha256sum --check SHA256SUMS
+      - name: Build and sign the repositories
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          scripts/build-repository.sh packages site
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  test:
+    name: Install (${{ matrix.image }}, ${{ matrix.runner }})
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        image: ["deb=debian:stable-slim", "deb=ubuntu:latest", "rpm=fedora:latest", "pacman=archlinux:base"]
+        exclude:
+          # Arch Linux has no official image for ARM.
+          - runner: ubuntu-24.04-arm
+            image: pacman=archlinux:base
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: github-pages
+          path: artifact
+      - name: Install from a local copy of the site
+        run: |
+          mkdir -p www/rncdu
+          tar -xf artifact/artifact.tar -C www/rncdu
+          python3 -m http.server 8000 --bind 127.0.0.1 --directory www &
+          sleep 2
+          scripts/test-repository.sh http://127.0.0.1:8000/rncdu ${{ matrix.image }}
+
+  deploy:
+    name: Deploy
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

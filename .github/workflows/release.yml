@@ -1,5 +1,6 @@
 # Builds the packages and tests them on several distributions. A tag such as v0.1.0
-# also publishes them as a GitHub release; a manual run is a rehearsal.
+# also publishes them as a GitHub release, in the package repositories and on crates.io.
+# A manual run is a rehearsal.
 name: Release
 
 on:
@@ -97,6 +98,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -111,3 +113,9 @@ jobs:
           scripts/release-notes.sh "$version" > notes.md
           gh release create "$GITHUB_REF_NAME" dist/* \
             --verify-tag --title "rncdu $version" --notes-file notes.md
+      - name: Update the package repositories and crates.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run repository.yml --ref main
+          gh workflow run crates.yml --ref main -f tag="$GITHUB_REF_NAME"
