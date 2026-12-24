@@ -104,6 +104,8 @@ struct Job {
 
 struct Shared {
     settings: Settings,
+    /// An entry of the first directory that is left out.
+    skip: Option<Vec<u8>>,
     next_ticket: AtomicU64,
     queue: Queue<Job>,
     /// Listings the receiver is done with.
@@ -149,15 +151,36 @@ pub fn start(path: &Path, options: ScanOptions) -> io::Result<Scan> {
         options: Arc::new(options),
         root_dev: root.dev,
     };
-    launch(root_path, root, settings)
+    launch(root_path, root, settings, None)
 }
 
 /// Scans a directory from an earlier scan again. The path must be the one from that scan.
 pub fn rescan(path: &Path, settings: &Settings) -> io::Result<Scan> {
-    launch(path.to_owned(), platform::stat(path)?, settings.clone())
+    let root = platform::stat(path)?;
+    launch(path.to_owned(), root, settings.clone(), None)
 }
 
-fn launch(root_path: PathBuf, root: Meta, settings: Settings) -> io::Result<Scan> {
+/// Scans the directory above one from an earlier scan, except for the one that is known
+/// already.
+pub fn scan_above(known: &Path, settings: &Settings) -> io::Result<Scan> {
+    let (Some(path), Some(name)) = (known.parent(), known.file_name()) else {
+        return Err(io::Error::from(io::ErrorKind::NotFound));
+    };
+    let root = platform::stat(path)?;
+    if settings.options.one_file_system && root.dev != settings.root_dev {
+        let text = "On another filesystem, and -x stays on one";
+        return Err(io::Error::new(io::ErrorKind::CrossesDevices, text));
+    }
+    let skip = platform::path_to_bytes(Path::new(name)).to_vec();
+    launch(path.to_owned(), root, settings.clone(), Some(skip))
+}
+
+fn launch(
+    root_path: PathBuf,
+    root: Meta,
+    settings: Settings,
+    skip: Option<Vec<u8>>,
+) -> io::Result<Scan> {
     if root.kind != Kind::Dir {
         return Err(io::Error::from(io::ErrorKind::NotADirectory));
     }
@@ -171,6 +194,7 @@ fn launch(root_path: PathBuf, root: Meta, settings: Settings) -> io::Result<Scan
     let threads = settings.options.threads.get();
     let shared = Arc::new(Shared {
         settings: settings.clone(),
+        skip,
         used,
         next_ticket: AtomicU64::new(1),
         queue: Queue::new(Job {
@@ -264,8 +288,12 @@ impl Shared {
         let blank = || Listing::reuse(self.used.try_recv().ok(), job.ticket);
         let mut listing = blank();
         let mut closed = false;
+        let skip = self.skip.as_deref().filter(|_| job.ticket == Ticket::ROOT);
 
         let result = platform::read_dir(&job.path, buffer, |name, meta| {
+            if skip == Some(name) {
+                return ControlFlow::Continue(());
+            }
             let meta = self.classify(job, name, meta);
             let descend = meta.kind == Kind::Dir && !meta.flags.is_uncounted();
             let ticket = descend.then(|| Ticket(self.next_ticket.fetch_add(1, Ordering::Relaxed)));

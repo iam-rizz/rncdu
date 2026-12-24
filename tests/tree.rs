@@ -191,8 +191,8 @@ fn all_dirs(t: &Tree) -> Vec<NodeId> {
 proptest! {
     /// Few inodes and many links, so the indexed and plain paths both run.
     #[test]
-    fn totals_match_a_full_recount(ops in prop::collection::vec((any::<prop::sample::Index>(), 0u8..20, 1u64..4), 1..200)) {
-        let mut t = Tree::new(b"/", &dir(1)).unwrap();
+    fn totals_match_a_full_recount(ops in prop::collection::vec((any::<prop::sample::Index>(), 0u8..21, 1u64..4), 1..200)) {
+        let mut t = Tree::new(b"/some/where/very/deep", &dir(1)).unwrap();
         for (pick, op, n) in ops {
             let dirs = all_dirs(&t);
             let parent = dirs[pick.index(dirs.len())];
@@ -218,6 +218,18 @@ proptest! {
                     }
                 }
                 18 => t.clear(parent, &dir(n * 7)),
+                19 => {
+                    let known = |t: &Tree, d| (t.path(d), t.item(d).disk, t.item(d).flags, t.error_code(d));
+                    let (root, before) = (t.root(), known(&t, t.root()));
+                    let above = t.path_above().map(<[u8]>::to_vec);
+                    let old = t.add_above(&dir(n * 5)).unwrap();
+                    prop_assert_eq!(old.is_some(), above.is_some());
+                    if let (Some(old), Some(above)) = (old, above) {
+                        prop_assert_eq!(known(&t, old), before);
+                        prop_assert_eq!(t.path(root), above);
+                        prop_assert_eq!(t.children(root).collect::<Vec<_>>(), vec![old]);
+                    }
+                }
                 _ => {
                     let names = |t: &Tree| {
                         let ids = all_dirs(t);
@@ -315,4 +327,34 @@ fn paths_start_at_the_root() {
         assert_eq!(tree.path(b), expected.as_bytes());
         assert_eq!(tree.path(tree.root()), root.as_bytes());
     }
+}
+
+#[test]
+fn the_directory_above_becomes_the_root() {
+    let mut t = Tree::new(b"/home/me", &dir(10)).unwrap();
+    let a = t.add(t.root(), b"a", &dir(1)).unwrap();
+    let f = t.add(t.root(), b"f", &file(100, 50)).unwrap();
+    t.mark_error(t.root(), Some(13));
+
+    assert_eq!(t.path_above(), Some(&b"/home"[..]));
+    let me = t.add_above(&dir(7)).unwrap().unwrap();
+    assert_eq!(t.path(t.root()), b"/home");
+    assert_eq!(
+        (t.path(me), t.path(a)),
+        (b"/home/me".to_vec(), b"/home/me/a".to_vec())
+    );
+    assert_eq!((t.item(me).disk, t.item(t.root()).disk), (111, 118));
+    assert_eq!((t.parent(f), t.parent(me)), (Some(me), Some(t.root())));
+    assert_eq!(t.error_code(me), Some(13));
+    assert_eq!(t.item(t.root()).flags, Flags::SUB_ERROR);
+
+    let home = t.add_above(&dir(7)).unwrap().unwrap();
+    assert_eq!(
+        (t.item(home).name, t.path(a)),
+        (&b"home"[..], b"/home/me/a".to_vec())
+    );
+    assert_eq!(t.path(t.root()), b"/");
+    assert_eq!(t.path_above(), None);
+    assert_eq!(t.add_above(&dir(7)), Ok(None));
+    assert_eq!(t.dir(t.root()).unwrap().items, 4);
 }

@@ -8,7 +8,7 @@ pub struct Ingest {
 }
 
 impl Ingest {
-    /// `dir` is the directory that is scanned. It must be empty.
+    /// `dir` is the directory that is scanned. Nothing in it may be found again.
     pub fn new(dir: NodeId) -> Self {
         Ingest {
             open: HashMap::from([(Ticket::ROOT, dir)]),

@@ -337,6 +337,82 @@ impl Tree {
         self.recheck_errors(self.nodes[dir.0 as usize].parent);
     }
 
+    /// The path of the directory above the root, if there is one.
+    pub fn path_above(&self) -> Option<&[u8]> {
+        let name = self.item(self.root()).name;
+        let end = name.iter().rposition(|&byte| byte == b'/')?;
+        // The slash belongs to the path if there is nothing else.
+        (name.len() > 1).then(|| &name[..end.max(1)])
+    }
+
+    /// Makes the directory above the root the new root. So far, the old root is the only
+    /// item in there. Returns the new id of the old root, or `None` if there is nothing
+    /// above it. All other ids stay the same.
+    pub fn add_above(&mut self, meta: &Meta) -> Result<Option<NodeId>, TreeError> {
+        let root = self.root();
+        let Some(above) = self.path_above() else {
+            return Ok(None);
+        };
+        let len = above.len() as u16;
+        let old = self.item(root);
+        let name = old.name[len.into()..].strip_prefix(b"/");
+        let name = name.unwrap_or(&old.name[len.into()..]).to_vec();
+        let data = self.dirs[0];
+        let copy = Meta {
+            kind: Kind::Dir,
+            flags: old.flags,
+            disk: old.disk,
+            apparent: old.apparent,
+            mtime: old.mtime,
+            ino: old.ino,
+            dev: data.dev,
+            nlink: 1,
+        };
+
+        // The root stays in the first place, so its contents move to a new node. The old
+        // name starts with the new one.
+        let id = self.push_node(root.0, &name, &copy)?;
+        let index = self.nodes[id.0 as usize].dir as usize;
+        self.dirs[index] = data;
+        let mut child = self.nodes[0].first_child;
+        self.nodes[id.0 as usize].first_child = child;
+        while child != NONE {
+            self.nodes[child as usize].parent = id.0;
+            child = self.nodes[child as usize].next_sibling;
+        }
+        if let Some(code) = self.errors.remove(&root.0) {
+            self.errors.insert(id.0, code);
+        }
+        for set in self.links.values_mut() {
+            if let Links::Many(dirs) = &mut set.links
+                && let Some(count) = dirs.remove(&root.0)
+            {
+                dirs.insert(id.0, count);
+                dirs.insert(root.0, 1);
+            }
+        }
+
+        let node = &mut self.nodes[0];
+        node.name_len = len;
+        node.first_child = id.0;
+        node.mtime = meta.mtime.unwrap_or(UNKNOWN_MTIME);
+        node.ino = meta.ino;
+        node.disk = node.disk.saturating_add(meta.disk);
+        node.apparent = node.apparent.saturating_add(meta.apparent);
+        let incomplete = node.flags.is_incomplete();
+        node.flags = Flags::default();
+        if incomplete {
+            node.flags.insert(Flags::SUB_ERROR);
+        }
+        self.dirs[0] = DirData {
+            own_disk: meta.disk,
+            own_apparent: meta.apparent,
+            items: data.items.saturating_add(1),
+            dev: meta.dev,
+        };
+        Ok(Some(id))
+    }
+
     /// Whether removed items use more memory than the ones that are left.
     pub fn is_sparse(&self) -> bool {
         self.removed > self.len()
