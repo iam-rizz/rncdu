@@ -1,6 +1,7 @@
 # rncdu
 
 [![CI](https://github.com/iam-rizz/rncdu/actions/workflows/ci.yml/badge.svg)](https://github.com/iam-rizz/rncdu/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/rncdu.svg)](https://crates.io/crates/rncdu)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 Find out what is filling your disk, from the terminal. rncdu is a disk usage analyzer
@@ -79,7 +80,7 @@ the repositories are.
 You need [Rust](https://rustup.rs) 1.88 or newer.
 
 ```sh
-cargo install --locked --git https://github.com/iam-rizz/rncdu
+cargo install --locked rncdu
 ```
 
 To build a static binary instead:

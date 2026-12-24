@@ -11,6 +11,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - Signed package repositories for apt, dnf and pacman at
   <https://iam-rizz.github.io/rncdu>.
+- rncdu is on [crates.io](https://crates.io/crates/rncdu): `cargo install --locked rncdu`.
 
 ## [0.1.0] - 2026-12-25
 
