@@ -256,8 +256,13 @@ fn compare_names(a: &[u8], b: &[u8]) -> Ordering {
     // Names in large directories often start alike. Skipping that part in blocks is a
     // lot faster than folding the case of every byte.
     const BLOCK: usize = 8;
-    let (blocks_a, blocks_b) = (a.chunks_exact(BLOCK), b.chunks_exact(BLOCK));
-    let alike = blocks_a.zip(blocks_b).take_while(|(a, b)| a == b).count() * BLOCK;
+    let (blocks_a, blocks_b) = (a.as_chunks::<BLOCK>().0, b.as_chunks::<BLOCK>().0);
+    let alike = blocks_a
+        .iter()
+        .zip(blocks_b)
+        .take_while(|(a, b)| a == b)
+        .count()
+        * BLOCK;
     let folded = a[alike..]
         .iter()
         .map(u8::to_ascii_lowercase)

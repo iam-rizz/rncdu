@@ -16,6 +16,7 @@ use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use std::io::{self, BufWriter, Stdout, stdout};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{panic, process, thread};
 
@@ -54,7 +55,7 @@ pub fn look(theme: ThemeName, ascii: bool, env: impl Fn(&str) -> Option<String>)
 
 /// Shows `tree` until the user quits. While `scan` is running, its results are added.
 pub fn run(tree: Tree, scan: Option<Scan>, ui: Ui, mouse: bool) -> io::Result<()> {
-    let mut screen = Screen::open(mouse)?;
+    let mut screen = Screen::open(mouse).inspect_err(|_| restore())?;
     let events = read_events()?;
     let mut app = App {
         scan: scan.map(|scan| Running {
@@ -187,6 +188,9 @@ impl App {
     }
 }
 
+/// Whether there is something for `restore` to do.
+static FULL_SCREEN: AtomicBool = AtomicBool::new(false);
+
 type Output = Terminal<CrosstermBackend<BufWriter<Stdout>>>;
 
 /// The terminal in full screen mode. Goes back to normal when dropped.
@@ -196,21 +200,11 @@ struct Screen {
 
 impl Screen {
     fn open(mouse: bool) -> io::Result<Self> {
-        // A panic message must not vanish together with the full screen mode.
-        let report = panic::take_hook();
-        panic::set_hook(Box::new(move |info| {
-            restore();
-            report(info);
-            // Without one of its threads the program would wait forever.
-            if thread::current().name() != Some("main") {
-                process::exit(101);
-            }
-        }));
-
+        FULL_SCREEN.store(true, Ordering::Relaxed);
         enable_raw_mode()?;
         let output = BufWriter::with_capacity(OUTPUT_BUFFER, stdout());
         let screen = Screen {
-            terminal: Terminal::new(CrosstermBackend::new(output)).inspect_err(|_| restore())?,
+            terminal: Terminal::new(CrosstermBackend::new(output))?,
         };
         execute!(stdout(), EnterAlternateScreen)?;
         if mouse {
@@ -228,8 +222,24 @@ impl Drop for Screen {
 
 /// Does as much as possible: after an error there is nothing better to do.
 fn restore() {
-    let _ = execute!(stdout(), DisableMouseCapture, LeaveAlternateScreen, Show);
-    let _ = disable_raw_mode();
+    if FULL_SCREEN.swap(false, Ordering::Relaxed) {
+        let _ = execute!(stdout(), DisableMouseCapture, LeaveAlternateScreen, Show);
+        let _ = disable_raw_mode();
+    }
+}
+
+/// Makes every panic end the program, with a message that stays visible. Without this, a
+/// scan that lost a thread would show incomplete totals as if nothing had happened.
+pub fn exit_on_panic() {
+    let report = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        restore();
+        report(info);
+        // The main thread ends the program by itself, and cleans up on the way.
+        if thread::current().name() != Some("main") {
+            process::exit(101);
+        }
+    }));
 }
 
 /// Reads the keyboard and mouse on a thread of its own, because waiting for them cannot
