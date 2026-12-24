@@ -1,0 +1,28 @@
+---
+source: tests/ui.rs
+expression: screen.text()
+---
+ rncdu  /home/me/Documents                                   92.8 GiB  20 items
+─ Disk usage · ┌ Help ──────────────────────────────────────────┐ not readable ─
+ > projects/   │ ↵ l     open the directory                     │██████████████
+   videos/     │ ← h     go back up                             │█████████▏
+   backup/     │ j k     move, also with arrows and PgUp PgDn   │███▍
+   notes.db    │ s n     sort by size or name                   │▎
+   secret/     │ C M     sort by item count or time             │▏
+   todo.md     │         the same key again reverses the order  │▏
+   node_modules│ a       disk usage or apparent size            │
+               │ /       filter by name, Esc shows all again    │
+               │ i       show or hide the details               │
+               │ ?       this help                              │
+               │ q       quit                                   │
+               │                                                │
+               │ !       could not be read                      │
+               │ .       something inside could not be read     │
+               │ <       matches an exclude pattern             │
+               │ >       on another filesystem                  │
+               │ ^       kernel filesystem                      │
+               │ H       hardlink, counted once per directory   │
+               │ @       link or special file                   │
+               └────────────────────────────────────────────────┘
+────────────────────────────────────────────────────────────────────────────────
+ ↵ open  ← up  / filter  s n C M sort  a size type  i details  ? help  q quit

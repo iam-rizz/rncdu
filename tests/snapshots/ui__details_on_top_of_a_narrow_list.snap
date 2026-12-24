@@ -1,0 +1,28 @@
+---
+source: tests/ui.rs
+expression: screen.text()
+---
+ rncdu  /home/me/Documents                                   92.8 GiB  20 items
+─ Disk usage · largest first ───────────────┌ Details ─────────────────────────┐
+ > projects/                                │ projects/                        │
+   videos/                                  │ Disk                    48.0 GiB │
+   backup/                                  │ Apparent                51.0 GiB │
+   notes.db                                 │ Items                         12 │
+   secret/                                  │ Modified             2 hours ago │
+   todo.md                                  │                                  │
+   node_modules/                            │ Largest inside                   │
+                                            │  rncdu/                 18.2 GiB │
+                                            │  web/                   12.4 GiB │
+                                            │  api/                    9.9 GiB │
+                                            │  infra/                  4.0 GiB │
+                                            │  mobile/                 3.5 GiB │
+                                            │                                  │
+                                            │                                  │
+                                            │                                  │
+                                            │                                  │
+                                            │                                  │
+                                            │                                  │
+                                            │                                  │
+                                            │                                  │
+────────────────────────────────────────────└──────────────────────────────────┘
+ ↵ open  ← up  / filter  s n C M sort  a size type  i details  ? help  q quit

@@ -1,0 +1,16 @@
+---
+source: tests/ui.rs
+expression: "Screen::new(tree, look(ThemeName::Dark), 80, 12).text()"
+---
+ rncdu  /tmp/empty                                             4.0 KiB  6 items
+─ Disk usage · largest first ───────────────────────────────────────────────────
+ > �[2J�[31mred                                        1 B   <1% ██████████████
+   caf�                                                1 B   <1% ██████████████
+   evil�gpj.exe                                        1 B   <1% ██████████████
+   two�lines                                           1 B   <1% ██████████████
+   xxxxxxxxxxxxxxxxxxxxx…xxxxxxxxxxxxxxxxxxxx          1 B   <1% ██████████████
+   写真写真写真写真写真…写真写真写真写真写真           1 B   <1% ██████████████
+
+
+────────────────────────────────────────────────────────────────────────────────
+ ↵ open  ← up  / filter  s n C M sort  a size type  i details  ? help  q quit

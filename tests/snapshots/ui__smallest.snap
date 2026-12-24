@@ -1,0 +1,14 @@
+---
+source: tests/ui.rs
+expression: "Screen::sized(40, 10).text()"
+---
+ /home/me/Documents  92.8 GiB  20 items
+─ Disk usage · largest first ───────────
+ > projects/             48.0 GiB   52%
+   videos/               31.7 GiB   34%
+   backup/               12.0 GiB   13%
+   notes.db               1.1 GiB    1%
+   secret/           !    4.0 KiB   <1%
+   todo.md                4.0 KiB   <1%
+────────────────────────────────────────
+ ↵ open  ← up  / filter  ? help  q quit

@@ -51,6 +51,33 @@ pub fn fit(text: &str, max: usize, ellipsis: &str) -> String {
     format!("{}{ellipsis}{}", &text[..head], &text[text.len() - tail..])
 }
 
+/// Breaks `text` into lines of at most `max` columns, between words where possible.
+pub fn wrap(text: &str, max: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    let mut used = 0;
+    for word in text.split_inclusive(' ') {
+        // The space after the last word of a line may stick out; it is trimmed below.
+        if used > 0 && used + width(word.trim_end()) > max {
+            lines.push(String::new());
+            used = 0;
+        }
+        for grapheme in word.graphemes(true) {
+            if used + grapheme.width() > max && grapheme != " " {
+                lines.push(String::new());
+                used = 0;
+            }
+            if let Some(line) = lines.last_mut() {
+                line.push_str(grapheme);
+            }
+            used += grapheme.width();
+        }
+    }
+    for line in &mut lines {
+        line.truncate(line.trim_end().len());
+    }
+    lines
+}
+
 /// Bytes of the leading graphemes that fit in `max` columns.
 fn take<'a>(graphemes: impl Iterator<Item = &'a str>, max: usize) -> usize {
     let mut columns = 0;

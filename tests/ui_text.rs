@@ -1,5 +1,5 @@
 use proptest::prelude::*;
-use rncdu::ui::text::{bar, clean, fit, width};
+use rncdu::ui::text::{bar, clean, fit, width, wrap};
 
 #[test]
 fn keeps_ordinary_names() {
@@ -55,6 +55,17 @@ fn never_cuts_a_wide_character_in_half() {
 }
 
 #[test]
+fn wraps_between_words() {
+    assert_eq!(
+        wrap("the size may be small", 10),
+        ["the size", "may be", "small"]
+    );
+    assert_eq!(wrap("exactly ten", 11), ["exactly ten"]);
+    assert_eq!(wrap("a verylongname", 6), ["a", "verylo", "ngname"]);
+    assert_eq!(wrap("", 5), [""]);
+}
+
+#[test]
 fn bars_use_eighths() {
     assert_eq!(bar(100, 100, 4, false), "████");
     assert_eq!(bar(50, 100, 4, false), "██  ");
@@ -86,6 +97,13 @@ proptest! {
         let fitted = fit(&text, max, "…");
         prop_assert!(width(&fitted) <= max);
         prop_assert!(width(&text) > max || fitted == text);
+    }
+
+    #[test]
+    fn wrapped_lines_never_exceed_the_width(name in "\\PC{0,40}", max in 2usize..30) {
+        for line in wrap(&clean(name.as_bytes(), false), max) {
+            prop_assert!(width(&line) <= max, "{:?}", line);
+        }
     }
 
     #[test]

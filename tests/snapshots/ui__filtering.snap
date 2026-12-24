@@ -1,0 +1,18 @@
+---
+source: tests/ui.rs
+expression: screen.text()
+---
+ rncdu  /home/me/Documents                                   92.8 GiB  20 items
+─ Disk usage · largest first ───────────────────────────── 1 item not readable ─
+ > notes.db                                        1.1 GiB    1% ▎
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────
+ Filter: DB  1 of 7
+ ↵ keep  Esc clear

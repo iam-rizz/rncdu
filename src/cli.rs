@@ -1,3 +1,4 @@
+use crate::ui::theme::ThemeName;
 use clap::Parser;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -33,4 +34,20 @@ pub struct Cli {
     /// Import FILE instead of scanning, "-" for standard input
     #[arg(short = 'f', value_name = "FILE")]
     pub import: Option<PathBuf>,
+
+    /// Start with apparent sizes instead of disk usage
+    #[arg(long)]
+    pub apparent_size: bool,
+
+    /// Colors of the interface
+    #[arg(long, value_enum, default_value_t = ThemeName::Dark)]
+    pub theme: ThemeName,
+
+    /// Draw lines and bars with ASCII characters
+    #[arg(long)]
+    pub ascii: bool,
+
+    /// Leave the mouse to the terminal, for example to select text
+    #[arg(long)]
+    pub no_mouse: bool,
 }

@@ -282,6 +282,24 @@ impl Tree {
         (parent != NONE).then_some(NodeId(parent))
     }
 
+    /// The full path of an item, starting with the name of the root.
+    pub fn path(&self, id: NodeId) -> Vec<u8> {
+        let mut parts = vec![self.item(id).name];
+        let mut cur = id;
+        while let Some(parent) = self.parent(cur) {
+            parts.push(self.item(parent).name);
+            cur = parent;
+        }
+        let mut path = Vec::new();
+        for part in parts.into_iter().rev() {
+            if !path.is_empty() && !path.ends_with(b"/") {
+                path.push(b'/');
+            }
+            path.extend_from_slice(part);
+        }
+        path
+    }
+
     pub fn first_child(&self, id: NodeId) -> Option<NodeId> {
         let child = self.nodes[id.0 as usize].first_child;
         (child != NONE).then_some(NodeId(child))

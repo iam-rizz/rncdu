@@ -161,3 +161,14 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn paths_start_at_the_root() {
+    for (root, expected) in [("/", "/a/b"), ("/home/me", "/home/me/a/b")] {
+        let mut tree = Tree::new(root.as_bytes(), &Meta::new(Kind::Dir)).unwrap();
+        let a = tree.add(tree.root(), b"a", &Meta::new(Kind::Dir)).unwrap();
+        let b = tree.add(a, b"b", &Meta::new(Kind::File)).unwrap();
+        assert_eq!(tree.path(b), expected.as_bytes());
+        assert_eq!(tree.path(tree.root()), root.as_bytes());
+    }
+}

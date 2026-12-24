@@ -1,0 +1,18 @@
+---
+source: tests/ui.rs
+expression: screen.text()
+---
+ rncdu  /home/me/Documents                                   92.8 GiB  20 items
+─ Disk usage · largest first ───────────────────────────── 1 item not readable ─
+
+
+
+                               No match for 'xyz'
+                             Esc clears the filter
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────
+ Filter: xyz  0 of 7
+ ↵ keep  Esc clear

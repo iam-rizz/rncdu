@@ -14,10 +14,11 @@ impl Ingest {
         }
     }
 
-    pub fn apply(&mut self, tree: &mut Tree, listing: &Listing) -> Result<(), TreeError> {
+    /// Returns the directory that the listing belongs to.
+    pub fn apply(&mut self, tree: &mut Tree, listing: &Listing) -> Result<NodeId, TreeError> {
         let Some(&dir) = self.open.get(&listing.dir) else {
             debug_assert!(false, "listing for an unknown directory");
-            return Ok(());
+            return Ok(tree.root());
         };
         let mut start = 0;
         for entry in &listing.entries {
@@ -34,6 +35,6 @@ impl Ingest {
         if listing.last {
             self.open.remove(&listing.dir);
         }
-        Ok(())
+        Ok(dir)
     }
 }

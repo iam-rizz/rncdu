@@ -1,0 +1,16 @@
+---
+source: tests/ui.rs
+expression: screen.text()
+---
+ rncdu  /tmp/empty                                             4.0 KiB  0 items
+─ Disk usage · largest first ───────────────────────────────────────────────────
+
+
+
+                                Empty directory
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────
+ ↵ open  ← up  / filter  s n C M sort  a size type  i details  ? help  q quit
