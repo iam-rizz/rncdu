@@ -74,6 +74,19 @@ impl Session {
         String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
     }
 
+    /// Waits for the end of a scan: only then it asks whether to delete something.
+    fn wait_until_idle(&mut self) {
+        self.clear();
+        while !self.output().contains("permanently?") {
+            self.press("d");
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.press("n?");
+        self.wait_for("Help");
+        self.clear();
+        self.press(" ");
+    }
+
     /// Forgets what was printed so far.
     fn clear(&self) {
         self.output.lock().unwrap().clear();
@@ -313,12 +326,9 @@ fn quitting_stops_a_deletion() {
     session.wait_for("many/");
     session.press("/many\r");
     session.wait_for("1 of 2");
+    session.wait_until_idle();
     session.press("d");
-    // As long as the scan is running, it only says so.
-    while !session.output().contains("permanently?") {
-        thread::sleep(Duration::from_millis(5));
-        session.press("d");
-    }
+    session.wait_for("permanently?");
     session.press("y");
     session.press("\x03");
     assert!(session.exit().success());
@@ -341,11 +351,11 @@ fn goes_above_the_first_directory_and_back() {
     session.wait_for("aaaa/");
     assert!(!session.output().contains("beside"));
 
-    // The scan may still be running, but not for long.
-    while !session.output().contains("beside.txt") {
-        session.press("h");
-        thread::sleep(Duration::from_millis(5));
-    }
+    session.wait_until_idle();
+    session.press("h");
+    session.wait_for("again");
+    session.press("h");
+    session.wait_for("beside.txt");
     session.clear();
     session.press("\r\r");
     session.wait_for("movie.mkv");

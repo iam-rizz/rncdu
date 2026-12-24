@@ -41,7 +41,11 @@ jobs:
       - run: rustup toolchain install ${{ matrix.rust }} --profile minimal
       - run: rustup default ${{ matrix.rust }}
       - uses: Swatinem/rust-cache@v2
+      # Tests with mount points need user namespaces, which Ubuntu restricts.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo test --locked
+        env:
+          RNCDU_REQUIRE_NAMESPACES: 1
 
   static:
     name: Static build

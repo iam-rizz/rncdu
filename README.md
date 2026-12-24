@@ -11,14 +11,18 @@ writes the same export files.
 ![A home directory in rncdu: the largest directories with bars on the left, details of the selected one on the right](assets/screenshot.svg)
 
 > [!NOTE]
-> rncdu is in early development and runs on Linux. It cannot delete files yet. That,
-> macOS and Windows are on the [roadmap](#roadmap).
+> rncdu is in early development and runs on Linux. macOS and Windows are on the
+> [roadmap](#roadmap).
 
 ## Features
 
 - **No waiting.** Browse, sort and filter while the scan is still running.
 - **Details at a glance.** On wide terminals, a panel shows the largest items inside the
   selected directory without opening it.
+- **Careful when deleting.** It asks first, and the answer is no until you choose yes.
+  Links are never followed, and other filesystems and mount points stay untouched.
+- **Start anywhere.** Go above the directory you started in, and only what is new gets
+  scanned.
 - **Parallel by default.** One worker per CPU reads directories. Half a million files
   take about 0.12 seconds once the disk cache is warm.
 - **Totals you can trust.** The test suite checks the results against `du` and `ncdu`.
@@ -125,22 +129,39 @@ Items:         507,640
 | Key | Action |
 |---|---|
 | `↑` `↓` or `k` `j`, `PgUp` `PgDn`, `Home` `End` | Move |
-| `Enter`, `→` or `l` | Open the directory |
-| `←`, `Backspace` or `h` | Go back up |
+| `Enter`, `→` or `l` | Open the directory, with the cursor where you left it |
+| `←`, `Backspace` or `h` | Go back up; twice in the first directory to scan the one above |
 | `s` `n` `C` `M` | Sort by size, name, item count or time; again to reverse |
 | `a` | Switch between disk usage and apparent size |
 | `/` | Filter by name; `Esc` shows everything again |
 | `i` | Show or hide the details |
+| `d` | Delete the selected item permanently, after a question |
+| `r` | Scan the directory again |
 | `?` | Help, including the meaning of the marks beside the sizes |
 | `q` | Quit |
 
-With the mouse, click an item to select it and click it again to open it. The wheel
-scrolls.
+With the mouse, click an item to select it and click it again to open it. A click on the
+path at the top goes back up. The wheel scrolls.
+
+### Deleting
+
+There is no trash: what you delete is gone. `d` opens a question with the full path, the
+size and the number of items. `y` deletes, `Enter` follows the highlighted answer, which is
+"No" at first. A directory goes with everything inside, including items that were excluded
+or added after the scan.
+
+Before it starts, rncdu checks by inode number that the item is still the one from the
+scan. If it is not, nothing is deleted.
+
+`Esc` stops a deletion. If something cannot be deleted, rncdu continues with the rest, lists
+what is left and why, and scans that directory again. Start it with `-r` to turn deleting
+off.
 
 ### Options
 
 | Option | Description |
 |---|---|
+| `-r`, `--read-only` | Turn deleting off |
 | `-x`, `--one-file-system` | Stay on the filesystem of the scanned directory |
 | `--exclude <PATTERN>` | Leave out matching items; can be repeated |
 | `--include-kernfs` | Include `/proc`, `/sys` and other kernel filesystems |
@@ -165,10 +186,11 @@ scrolls.
 
 ## Compared with ncdu
 
-ncdu is mature and runs on more systems. It can also delete files, refresh a directory and
-open a shell, which rncdu cannot do yet. In what both can do, these are the differences:
+ncdu is mature and runs on more systems. It can also open a shell, which rncdu cannot do.
+In what both can do, these are the differences:
 
 - rncdu shows results while it scans. ncdu shows them when the scan is complete.
+- rncdu can go above the directory it started in. ncdu stays inside.
 - rncdu scans with one thread per CPU. ncdu uses a single thread unless you pass `-t`.
 - rncdu leaves out kernel filesystems by default. ncdu includes them.
 - rncdu needs almost twice the memory per item.
@@ -198,7 +220,7 @@ Core i5-11500 with btrfs. rncdu is the static musl build. Reproduce it with
 - [x] Signed package repositories for apt, dnf and pacman
 - [x] Interactive interface: browse while scanning, detail panel, sorting, filtering,
       themes and mouse support
-- [ ] Deleting files and rescanning directories
+- [x] Deleting files and rescanning directories
 - [ ] macOS and Windows support
 
 See the [changelog](CHANGELOG.md) for what has changed so far.
@@ -212,8 +234,9 @@ cargo fmt                                    # format
 scripts/bench.py target/release/rncdu /usr   # compare with ncdu
 ```
 
-Tests that compare with ncdu are skipped when it is not installed. Set
-`RNCDU_REQUIRE_NCDU=1` to make them fail instead.
+Tests that compare with ncdu are skipped when it is not installed, and tests with mount
+points when user namespaces are not available. Set `RNCDU_REQUIRE_NCDU=1` and
+`RNCDU_REQUIRE_NAMESPACES=1` to make them fail instead.
 
 Bug reports and pull requests are welcome in the
 [issue tracker](https://github.com/iam-rizz/rncdu/issues).

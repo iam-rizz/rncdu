@@ -286,15 +286,19 @@
 <text x="106.4" y="331.7" textLength="16.8" fill="#98a2ad">up</text>
 <text x="140.0" y="331.7" textLength="8.4" fill="#d8dee4">/</text>
 <text x="156.8" y="331.7" textLength="50.4" fill="#98a2ad">filter</text>
-<text x="224.0" y="331.7" textLength="58.8" fill="#d8dee4">s n C M</text>
-<text x="291.2" y="331.7" textLength="33.6" fill="#98a2ad">sort</text>
-<text x="341.6" y="331.7" textLength="8.4" fill="#d8dee4">a</text>
-<text x="358.4" y="331.7" textLength="75.6" fill="#98a2ad">size type</text>
-<text x="450.8" y="331.7" textLength="8.4" fill="#d8dee4">i</text>
-<text x="467.6" y="331.7" textLength="58.8" fill="#98a2ad">details</text>
-<text x="543.2" y="331.7" textLength="8.4" fill="#d8dee4">?</text>
-<text x="560.0" y="331.7" textLength="33.6" fill="#98a2ad">help</text>
-<text x="610.4" y="331.7" textLength="8.4" fill="#d8dee4">q</text>
-<text x="627.2" y="331.7" textLength="33.6" fill="#98a2ad">quit</text>
+<text x="224.0" y="331.7" textLength="8.4" fill="#d8dee4">d</text>
+<text x="240.8" y="331.7" textLength="50.4" fill="#98a2ad">delete</text>
+<text x="308.0" y="331.7" textLength="58.8" fill="#d8dee4">s n C M</text>
+<text x="375.2" y="331.7" textLength="33.6" fill="#98a2ad">sort</text>
+<text x="425.6" y="331.7" textLength="8.4" fill="#d8dee4">i</text>
+<text x="442.4" y="331.7" textLength="58.8" fill="#98a2ad">details</text>
+<text x="518.0" y="331.7" textLength="8.4" fill="#d8dee4">r</text>
+<text x="534.8" y="331.7" textLength="50.4" fill="#98a2ad">rescan</text>
+<text x="602.0" y="331.7" textLength="8.4" fill="#d8dee4">a</text>
+<text x="618.8" y="331.7" textLength="75.6" fill="#98a2ad">size type</text>
+<text x="711.2" y="331.7" textLength="8.4" fill="#d8dee4">?</text>
+<text x="728.0" y="331.7" textLength="33.6" fill="#98a2ad">help</text>
+<text x="778.4" y="331.7" textLength="8.4" fill="#d8dee4">q</text>
+<text x="795.2" y="331.7" textLength="33.6" fill="#98a2ad">quit</text>
 </g>
 </svg>

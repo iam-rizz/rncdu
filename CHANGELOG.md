@@ -7,6 +7,25 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- `d` deletes the selected item permanently, after a question whose answer is "No" until
+  something else is chosen.
+  - An item whose inode number has changed since the scan is refused. Links are deleted,
+    not followed, and nothing on other filesystems, btrfs subvolumes or mount points is
+    touched.
+  - `Esc` stops a deletion. What cannot be deleted is listed with the reasons.
+- `r` scans the current directory again.
+- Going up twice in the first directory scans the one above it. Everything that is known
+  already stays available in the meantime.
+- Directories open with the cursor where it was before.
+- A click on the path goes back up.
+- `--read-only` (`-r`) turns deleting off.
+
+### Changed
+
+- Pasted text is only used while typing a filter, and never as keys.
+
 ## [0.2.0] - 2026-12-25
 
 The interactive interface is here. Deleting files is not possible yet.
