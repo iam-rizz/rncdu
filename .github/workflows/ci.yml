@@ -14,6 +14,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The default of 256 random cases per test misses rare combinations.
+  PROPTEST_CASES: 20000
 
 jobs:
   lint:
