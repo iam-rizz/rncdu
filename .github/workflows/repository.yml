@@ -26,7 +26,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download --dir packages
+          gh release download --pattern '*' --dir packages
           cd packages && sha256sum --check SHA256SUMS
       - name: Build and sign the repositories
         env:
