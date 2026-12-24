@@ -30,3 +30,24 @@ pub fn count(number: u64) -> String {
     }
     out
 }
+
+/// How long before `now` something happened. Both are seconds since the Unix epoch.
+pub fn ago(now: i64, then: i64) -> String {
+    const MINUTE: i64 = 60;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    let seconds = now.saturating_sub(then);
+    let (amount, unit) = match seconds {
+        ..0 => return "in the future".to_owned(),
+        0..MINUTE => return "just now".to_owned(),
+        MINUTE..HOUR => (seconds / MINUTE, "minute"),
+        HOUR..DAY => (seconds / HOUR, "hour"),
+        _ => match seconds / DAY {
+            days @ ..30 => (days, "day"),
+            days @ 30..365 => (days / 30, "month"),
+            days => (days / 365, "year"),
+        },
+    };
+    let plural = if amount == 1 { "" } else { "s" };
+    format!("{amount} {unit}{plural} ago")
+}
