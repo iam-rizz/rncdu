@@ -12,7 +12,7 @@ pub fn write(tree: &Tree, out: &mut impl Write) -> io::Result<()> {
     let mut buf = Vec::with_capacity(BUFFER + 4096);
     buf.extend(b"[1,2,{\"progname\":\"rncdu\",\"progver\":\"");
     buf.extend(env!("CARGO_PKG_VERSION").as_bytes());
-    number(&mut buf, "\",\"timestamp\":", timestamp);
+    number(&mut buf, b"\",\"timestamp\":", timestamp);
     buf.push(b'}');
 
     // Depth-first without recursion, so that deep trees cannot overflow the stack.
@@ -77,32 +77,31 @@ fn write_item(tree: &Tree, id: NodeId, buf: &mut Vec<u8>) {
     let dir = tree.dir(id);
     let (disk, apparent) = dir.map_or((item.disk, item.apparent), |d| (d.own_disk, d.own_apparent));
     if apparent != 0 {
-        number(buf, ",\"asize\":", apparent);
+        number(buf, b",\"asize\":", apparent);
     }
     if disk != 0 {
-        number(buf, ",\"dsize\":", disk);
+        number(buf, b",\"dsize\":", disk);
     }
     if let Some(dir) = dir {
         let parent = tree.parent(id).and_then(|parent| tree.dir(parent));
         if parent.map(|parent| parent.dev) != Some(dir.dev) {
-            number(buf, ",\"dev\":", dir.dev);
+            number(buf, b",\"dev\":", dir.dev);
         }
     }
     if item.flags.contains(Flags::HARDLINK) {
         // ncdu ignores the link when "notreg" is present as well, so a hardlinked
         // symlink is written like ncdu does it: as a link only.
-        number(buf, ",\"ino\":", item.ino);
-        number(buf, ",\"hlnkc\":true,\"nlink\":", tree.nlink(id).into());
+        number(buf, b",\"ino\":", item.ino);
+        number(buf, b",\"hlnkc\":true,\"nlink\":", tree.nlink(id).into());
     } else if item.kind == Kind::Other {
         buf.extend(b",\"notreg\":true");
     }
     if let Some(mtime) = item.mtime {
-        let label = if mtime < 0 {
-            ",\"mtime\":-"
+        if mtime < 0 {
+            number(buf, b",\"mtime\":-", mtime.unsigned_abs());
         } else {
-            ",\"mtime\":"
-        };
-        number(buf, label, mtime.unsigned_abs());
+            number(buf, b",\"mtime\":", mtime.unsigned_abs());
+        }
     }
     if item.flags.contains(Flags::READ_ERROR) {
         buf.extend(b",\"read_error\":true");
@@ -110,10 +109,11 @@ fn write_item(tree: &Tree, id: NodeId, buf: &mut Vec<u8>) {
     buf.push(b'}');
 }
 
-/// Appends `label` and `value`. Exports contain millions of numbers, and the
-/// `write!` machinery made up a third of the total run time.
-fn number(buf: &mut Vec<u8>, label: &str, mut value: u64) {
-    buf.extend(label.as_bytes());
+/// Appends `label` and `value`. Exports contain millions of these, so this avoids
+/// both `write!` and copies whose length is only known at run time. The latter call
+/// `memcpy`, which is slow for a few bytes in musl.
+fn number<const N: usize>(buf: &mut Vec<u8>, label: &[u8; N], mut value: u64) {
+    buf.extend(label);
     let mut digits = [0; 20]; // u64::MAX has 20 digits.
     let mut start = digits.len();
     loop {
@@ -124,7 +124,9 @@ fn number(buf: &mut Vec<u8>, label: &str, mut value: u64) {
             break;
         }
     }
-    buf.extend(&digits[start..]);
+    for &digit in &digits[start..] {
+        buf.push(digit);
+    }
 }
 
 /// Bytes that are not valid UTF-8 are written as they are, like ncdu does.

@@ -62,6 +62,28 @@ fn an_empty_root_is_closed() {
     assert_eq!(body(&t), b"[{\"name\":\"/x\",\"dev\":5}]]\n");
 }
 
+#[test]
+fn writes_the_full_number_range() {
+    let mut t = Tree::new(b"/", &dir(0, u64::MAX)).unwrap();
+    for (disk, mtime) in [(1, 0), (10, i64::MIN + 1), (u64::MAX, i64::MAX)] {
+        let meta = Meta {
+            disk,
+            mtime: Some(mtime),
+            ..Meta::new(Kind::File)
+        };
+        t.add(t.root(), b"f", &meta).unwrap();
+    }
+    assert_eq!(
+        String::from_utf8(body(&t)).unwrap(),
+        concat!(
+            "[{\"name\":\"/\",\"dev\":18446744073709551615},\n",
+            "{\"name\":\"f\",\"dsize\":18446744073709551615,\"mtime\":9223372036854775807},\n",
+            "{\"name\":\"f\",\"dsize\":10,\"mtime\":-9223372036854775807},\n",
+            "{\"name\":\"f\",\"dsize\":1,\"mtime\":0}]]\n",
+        )
+    );
+}
+
 /// One item with every kind of field, compared without the enclosing root.
 #[test]
 fn writes_every_field() {
