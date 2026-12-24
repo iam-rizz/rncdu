@@ -1,0 +1,14 @@
+---
+source: tests/ui.rs
+expression: screen.text()
+---
+┌ Delete permanently? ─────────────────┐
+│ /home/me/Documents/projects/         │
+│ 48.0 GiB, 12 items inside            │
+│                                      │
+│ This cannot be undone.               │
+│ Whatever was added after the scan (5 │
+│ minutes ago) is deleted as well.     │
+│                                      │
+│          [ No ]       Yes            │
+└──────────────────────────────────────┘

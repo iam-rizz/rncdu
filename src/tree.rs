@@ -45,8 +45,11 @@ impl Flags {
         self.0 |= other.0;
     }
 
-    fn remove(&mut self, other: Flags) {
+    /// Removes flags. Returns whether they were set.
+    fn take(&mut self, other: Flags) -> bool {
+        let found = self.contains(other);
         self.0 &= !other.0;
+        found
     }
 
     /// Whether the size of an item with these flags may be too small.
@@ -196,12 +199,13 @@ impl Tree {
             error_count: 0,
             removed: 0,
         };
-        let meta = Meta {
+        let mut meta = Meta {
             kind: Kind::Dir,
             ..*meta
         };
+        let failed = meta.flags.take(Flags::READ_ERROR);
         let root = tree.push_node(NONE, name, &meta)?;
-        if meta.flags.contains(Flags::READ_ERROR) {
+        if failed {
             tree.mark_error(root, None);
         }
         Ok(tree)
@@ -229,6 +233,8 @@ impl Tree {
     /// of every directory above it.
     pub fn add(&mut self, parent: NodeId, name: &[u8], meta: &Meta) -> Result<NodeId, TreeError> {
         let mut meta = *meta;
+        // `mark_error` puts it back, and is the only one to do that.
+        let failed = meta.flags.take(Flags::READ_ERROR);
         if meta.flags.is_uncounted() {
             meta.disk = 0;
             meta.apparent = 0;
@@ -252,7 +258,7 @@ impl Tree {
         } else {
             self.grow(parent.0, NONE, meta.disk, meta.apparent);
         }
-        if meta.flags.contains(Flags::READ_ERROR) {
+        if failed {
             self.mark_error(id, None);
         }
         Ok(id)
@@ -261,8 +267,11 @@ impl Tree {
     /// Flags `id` as unreadable and every directory above it as incomplete.
     /// `code` is the raw OS error, when there is one.
     pub fn mark_error(&mut self, id: NodeId, code: Option<i32>) {
-        self.nodes[id.0 as usize].flags.insert(Flags::READ_ERROR);
-        self.error_count += 1;
+        let flags = &mut self.nodes[id.0 as usize].flags;
+        if !flags.contains(Flags::READ_ERROR) {
+            flags.insert(Flags::READ_ERROR);
+            self.error_count += 1;
+        }
         if let Some(code) = code {
             self.errors.insert(id.0, code);
         }
@@ -562,9 +571,7 @@ impl Tree {
     }
 
     fn forget_error(&mut self, id: u32) {
-        let flags = &mut self.nodes[id as usize].flags;
-        if flags.contains(Flags::READ_ERROR) {
-            flags.remove(Flags::READ_ERROR);
+        if self.nodes[id as usize].flags.take(Flags::READ_ERROR) {
             self.error_count -= 1;
             self.errors.remove(&id);
         }
@@ -579,7 +586,7 @@ impl Tree {
             }
             drop(children);
             let node = &mut self.nodes[dir as usize];
-            node.flags.remove(Flags::SUB_ERROR);
+            node.flags.take(Flags::SUB_ERROR);
             dir = node.parent;
         }
     }

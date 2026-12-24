@@ -18,6 +18,8 @@ pub struct Theme {
     pub accent: Style,
     pub dir: Style,
     pub warn: Style,
+    /// Only for deleting.
+    pub danger: Style,
     /// Painted over the selected row.
     pub selection: Style,
 }
@@ -44,6 +46,7 @@ impl Theme {
                 accent: rgb(0x4FB3A5),
                 dir: rgb(0x7FB2E5),
                 warn: rgb(0xE0A84A),
+                danger: rgb(0xF07F6E),
                 selection: highlight(0x2A3540),
             },
             (ThemeName::Light, true) => Theme {
@@ -52,6 +55,7 @@ impl Theme {
                 accent: rgb(0x0B6E62),
                 dir: rgb(0x0A5CA8),
                 warn: rgb(0x8A5300),
+                danger: rgb(0xB3261E),
                 selection: highlight(0xD5E6E3),
             },
             (ThemeName::Dark, false) => Theme {
@@ -60,6 +64,7 @@ impl Theme {
                 accent: ansi(Color::Cyan),
                 dir: ansi(Color::LightBlue),
                 warn: ansi(Color::Yellow),
+                danger: ansi(Color::LightRed),
                 selection: reversed,
             },
             (ThemeName::Light, false) => Theme {
@@ -68,6 +73,7 @@ impl Theme {
                 accent: ansi(Color::Cyan),
                 dir: ansi(Color::Blue),
                 warn: ansi(Color::Red),
+                danger: ansi(Color::Red),
                 selection: reversed,
             },
             (ThemeName::Mono, _) => Theme {
@@ -76,6 +82,7 @@ impl Theme {
                 accent: Style::new().add_modifier(Modifier::BOLD),
                 dir: Style::new(),
                 warn: Style::new().add_modifier(Modifier::BOLD),
+                danger: Style::new().add_modifier(Modifier::BOLD),
                 selection: reversed,
             },
         }

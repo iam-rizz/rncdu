@@ -1,0 +1,28 @@
+---
+source: tests/ui.rs
+expression: screen.text()
+---
+ rncdu  /home/me/Documents                                   92.8 GiB  20 items
+─ Disk usage · largest first ───────────────────────────── 1 item not readable ─
+ > projects/                                      48.0 GiB   52% ██████████████
+   videos/                                        31.7 GiB   34% █████████▏
+   backup/                                        12.0 GiB   13% ███▍
+   notes.db                                        1.1 GiB    1% ▎
+   secret/                                    !    4.0 KiB   <1% ▏
+   todo.md                                         4.0 KiB   <1% ▏
+   node_modules/                              <          -
+            ┌ Deleting ────────────────────────────────────────────┐
+            │ 12,345 items deleted                                 │
+            │ projects/web/node_modules/�[31m                      │
+            │                                                      │
+            │ What is gone cannot be brought back                  │
+            └──────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────
+ Esc stop

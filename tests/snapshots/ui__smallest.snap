@@ -11,4 +11,4 @@ expression: "Screen::sized(40, 10).text()"
    secret/           !    4.0 KiB   <1%
    todo.md                4.0 KiB   <1%
 ────────────────────────────────────────
- ↵ open  ← up  / filter  ? help  q quit
+ ↵ open  ← up  ? help  q quit

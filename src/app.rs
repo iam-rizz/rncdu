@@ -1,6 +1,10 @@
-//! The main loop: feeds the scan and the keyboard into the interface.
+//! The main loop: feeds the scan and the keyboard into the interface, and does what the
+//! user asks for.
 
-use crate::scan::{Ingest, Scan};
+use crate::delete::{self, Deletion, Outcome, Reason, Target, Update};
+use crate::format::{count, items, reason, size};
+use crate::platform::name_to_os;
+use crate::scan::{self, Ingest, Listing, Scan, Settings};
 use crate::tree::{NodeId, Tree, TreeError};
 use crate::ui::theme::{Theme, ThemeName};
 use crate::ui::{Action, Look, Progress, Ui};
@@ -9,13 +13,16 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use std::io::{self, BufWriter, Stdout, stdout};
+use std::io::{self, BufWriter, ErrorKind, Stdout, stdout};
+use std::ops::ControlFlow;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{panic, process, thread};
@@ -54,16 +61,14 @@ pub fn look(theme: ThemeName, ascii: bool, env: impl Fn(&str) -> Option<String>)
 }
 
 /// Shows `tree` until the user quits. While `scan` is running, its results are added.
+/// Without a scan, the data can only be looked at.
 pub fn run(tree: Tree, scan: Option<Scan>, ui: Ui, mouse: bool) -> io::Result<()> {
     let mut screen = Screen::open(mouse).inspect_err(|_| restore())?;
     let events = read_events()?;
     let mut app = App {
-        scan: scan.map(|scan| Running {
-            ingest: Ingest::new(tree.root()),
-            scan,
-            dir: tree.root(),
-            frame: 0,
-        }),
+        settings: scan.as_ref().map(|scan| scan.settings().clone()),
+        scan: scan.map(|scan| Running::new(scan, tree.root())),
+        deletion: None,
         tree,
         ui,
         changed: false,
@@ -75,15 +80,38 @@ pub fn run(tree: Tree, scan: Option<Scan>, ui: Ui, mouse: bool) -> io::Result<()
 struct Running {
     scan: Scan,
     ingest: Ingest,
+    /// The directory that is scanned.
+    target: NodeId,
     /// The directory that was read last.
     dir: NodeId,
     frame: usize,
 }
 
+impl Running {
+    fn new(scan: Scan, target: NodeId) -> Self {
+        Running {
+            scan,
+            ingest: Ingest::new(target),
+            target,
+            dir: target,
+            frame: 0,
+        }
+    }
+}
+
+struct Deleting {
+    deletion: Deletion,
+    target: NodeId,
+}
+
+/// A scan and a deletion never run at the same time.
 struct App {
     tree: Tree,
     ui: Ui,
+    /// `None` for imported data.
+    settings: Option<Settings>,
     scan: Option<Running>,
+    deletion: Option<Deleting>,
     /// The tree has items that the interface has not seen.
     changed: bool,
     resort_at: Instant,
@@ -109,17 +137,32 @@ impl App {
                     ),
                     None => (never(), never()),
                 };
+                let updates = match &self.deletion {
+                    Some(deleting) => deleting.deletion.updates.clone(),
+                    None => never(),
+                };
                 select_biased! {
                     recv(events) -> event => {
                         let Ok(event) = event else { return Ok(()) };
-                        if self.ui.handle(&self.tree, &event?) == Action::Quit {
+                        if self.handle(&event?).is_break() {
                             return Ok(());
                         }
                         // Whatever else was typed in the meantime.
                         for event in events.try_iter() {
-                            if self.ui.handle(&self.tree, &event?) == Action::Quit {
+                            if self.handle(&event?).is_break() {
                                 return Ok(());
                             }
+                        }
+                        break;
+                    }
+                    recv(updates) -> update => {
+                        match update {
+                            Ok(Update::Progress { removed, path }) => {
+                                self.ui.set_deleting(removed, path);
+                            }
+                            Ok(Update::Done(outcome)) => self.deleted(outcome),
+                            // The thread always sends `Done` before it ends.
+                            Err(_) => self.deletion = None,
                         }
                         break;
                     }
@@ -130,12 +173,10 @@ impl App {
                             Err(_) => Ok(false),
                         };
                         if let Err(err) = &more {
-                            self.ui.set_message(format!("The scan stopped early: {err}"));
+                            self.ui.show_notice("The scan stopped early", err.to_string());
                         }
                         if !more.unwrap_or(false) {
-                            self.scan = None;
-                            self.changed = true;
-                            self.resort_at = Instant::now();
+                            self.scanned();
                             break;
                         }
                     }
@@ -144,8 +185,35 @@ impl App {
         }
     }
 
+    /// Breaks when the user quits.
+    fn handle(&mut self, event: &Event) -> ControlFlow<()> {
+        match self.ui.handle(&self.tree, event) {
+            Action::Continue => {}
+            Action::Quit => return ControlFlow::Break(()),
+            Action::Rescan => {
+                let dir = self.ui.dir();
+                if let Err(err) = self.rescan(dir) {
+                    let hint = if err.kind() == ErrorKind::NotFound && dir != self.tree.root() {
+                        ". Go up and scan again there."
+                    } else {
+                        ""
+                    };
+                    self.ui
+                        .set_message(format!("Cannot scan again: {}{hint}", reason(&err)));
+                }
+            }
+            Action::Delete(id) => self.delete(id),
+            Action::Stop => {
+                if let Some(deleting) = &self.deletion {
+                    deleting.deletion.stop();
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
     /// Adds results of the scan for a short while. Returns false once it is complete.
-    fn ingest(&mut self, mut listing: crate::scan::Listing) -> Result<bool, TreeError> {
+    fn ingest(&mut self, mut listing: Listing) -> Result<bool, TreeError> {
         let Some(running) = &mut self.scan else {
             return Ok(false);
         };
@@ -162,6 +230,119 @@ impl App {
                 Err(err) => return Ok(err.is_empty()),
             };
         }
+    }
+
+    /// Ends the scan.
+    fn scanned(&mut self) {
+        if let Some(running) = self.scan.take() {
+            self.ui.set_scanned(running.target, unix_time());
+        }
+        self.changed = true;
+        self.resort_at = Instant::now();
+    }
+
+    /// Starts to scan a directory again. Nothing changes if that is not possible.
+    fn rescan(&mut self, dir: NodeId) -> io::Result<()> {
+        let Some(settings) = self.settings.as_ref().filter(|_| self.is_idle()) else {
+            return Ok(());
+        };
+        let path = self.tree.path(dir);
+        let scan = scan::rescan(Path::new(&name_to_os(&path)), settings)?;
+        self.ui.expect_rescan(&self.tree, dir);
+        self.tree.clear(dir, &scan.root);
+        let dir = self.tidy(dir);
+        self.scan = Some(Running::new(scan, dir));
+        Ok(())
+    }
+
+    fn is_idle(&self) -> bool {
+        self.scan.is_none() && self.deletion.is_none()
+    }
+
+    fn delete(&mut self, id: NodeId) {
+        let Some(target) = Target::new(&self.tree, id).filter(|_| self.is_idle()) else {
+            return;
+        };
+        match delete::start(target) {
+            Ok(deletion) => {
+                self.ui.set_deleting(0, self.tree.item(id).name.to_vec());
+                self.deletion = Some(Deleting {
+                    deletion,
+                    target: id,
+                });
+            }
+            Err(err) => self
+                .ui
+                .set_message(format!("Cannot delete: {}", reason(&err))),
+        }
+    }
+
+    /// Brings the tree in line with what a deletion has done.
+    fn deleted(&mut self, outcome: Outcome) {
+        let Some(Deleting { target, .. }) = self.deletion.take() else {
+            return;
+        };
+        self.ui.finish_deleting();
+        let removed = items(outcome.removed);
+        if outcome.complete {
+            let before = self.tree.item(self.tree.root()).disk;
+            self.remove(target);
+            let freed = before - self.tree.item(self.tree.root()).disk;
+            self.ui
+                .set_message(format!("Deleted {removed}, {}", size(freed)));
+            return;
+        }
+
+        if outcome.failed == 0 {
+            self.ui.set_message(format!("Stopped after {removed}"));
+        } else {
+            let outdated = outcome.removed == 0
+                && outcome.failures.iter().any(|f| match &f.reason {
+                    Reason::Changed | Reason::NotScanned => true,
+                    Reason::Io(err) => err.kind() == ErrorKind::NotFound,
+                    _ => false,
+                });
+            let text = match outcome.removed {
+                0 if outdated => "Nothing was deleted. Press r to scan the directory again.",
+                0 => "Nothing was deleted.",
+                _ => &format!(
+                    "{removed} deleted, {} could not be deleted.",
+                    count(outcome.failed)
+                ),
+            };
+            let more = outcome.failed - outcome.failures.len() as u64;
+            let failures = outcome.failures.into_iter();
+            let failures = failures.map(|f| (f.path, f.reason.to_string())).collect();
+            self.ui.show_failures(text.to_owned(), failures, more);
+        }
+        // Some of it is gone. Only a look at the disk can tell what is left.
+        if outcome.removed > 0
+            && let Err(err) = self.rescan(target)
+        {
+            if err.kind() == ErrorKind::NotFound {
+                self.remove(target);
+            } else {
+                self.tree.mark_error(target, err.raw_os_error());
+                self.ui.refresh(&self.tree);
+            }
+        }
+    }
+
+    fn remove(&mut self, id: NodeId) {
+        self.ui.forget(id);
+        self.tree.remove(id);
+        self.tidy(self.tree.root());
+    }
+
+    /// Call after items were removed. Returns the current id of `id`.
+    fn tidy(&mut self, id: NodeId) -> NodeId {
+        if !self.tree.is_sparse() {
+            self.ui.refresh(&self.tree);
+            return id;
+        }
+        let moved = self.tree.compact();
+        self.ui.relocate(&self.tree, &moved);
+        moved.get(id).unwrap_or(self.tree.root())
     }
 
     /// Brings the interface up to date before a frame.
@@ -206,7 +387,7 @@ impl Screen {
         let screen = Screen {
             terminal: Terminal::new(CrosstermBackend::new(output))?,
         };
-        execute!(stdout(), EnterAlternateScreen)?;
+        execute!(stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
         if mouse {
             execute!(stdout(), EnableMouseCapture)?;
         }
@@ -223,7 +404,13 @@ impl Drop for Screen {
 /// Does as much as possible: after an error there is nothing better to do.
 fn restore() {
     if FULL_SCREEN.swap(false, Ordering::Relaxed) {
-        let _ = execute!(stdout(), DisableMouseCapture, LeaveAlternateScreen, Show);
+        let _ = execute!(
+            stdout(),
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            LeaveAlternateScreen,
+            Show
+        );
         let _ = disable_raw_mode();
     }
 }

@@ -1,6 +1,6 @@
 //! The rows of one directory: order, filter, cursor and scrolling.
 
-use crate::tree::{Item, NodeId, Tree};
+use crate::tree::{Item, Moved, NodeId, Tree};
 use std::cmp::Ordering;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +42,8 @@ pub struct List {
     /// Until the user moves the cursor, it stays on the first row. After that it
     /// stays on its item, wherever that goes.
     follow: Option<NodeId>,
+    /// The name of the item to follow, until a new scan has found it.
+    lost: Option<Vec<u8>>,
     offset: usize,
     height: usize,
 }
@@ -59,6 +61,7 @@ impl List {
             filter: String::new(),
             cursor: 0,
             follow: None,
+            lost: None,
             offset: 0,
             height: 0,
         }
@@ -119,6 +122,30 @@ impl List {
         self.cursor = 0;
         self.offset = 0;
         self.follow = select;
+        self.lost = None;
+    }
+
+    /// Call before the directory is scanned again: its items come back as new ones.
+    pub fn expect_rescan(&mut self, tree: &Tree) {
+        if let Some(id) = self.follow.take() {
+            self.lost = Some(tree.item(id).name.to_vec());
+        }
+    }
+
+    /// Call before `id` is removed. If it is selected, the next item takes over.
+    pub fn forget(&mut self, id: NodeId) {
+        if self.selected() == Some(id) {
+            let next = self.rows.get(self.cursor + 1);
+            let before = self.cursor.checked_sub(1).and_then(|at| self.rows.get(at));
+            self.follow = next.or(before).copied();
+        }
+    }
+
+    /// Call after the tree was compacted, and `refresh` after that.
+    pub fn relocate(&mut self, moved: &Moved, root: NodeId) {
+        self.dir = moved.get(self.dir).unwrap_or(root);
+        self.follow = self.follow.and_then(|id| moved.get(id));
+        self.rows.clear();
     }
 
     /// Selects an order, or reverses it if it is active already. Call `refresh`
@@ -151,6 +178,10 @@ impl List {
             let item = tree.item(id);
             self.total += 1;
             self.largest = self.largest.max(self.size.of(&item));
+            if self.lost.as_deref() == Some(item.name) {
+                self.follow = Some(id);
+                self.lost = None;
+            }
             if filter.is_empty() || matches(item.name, &filter) {
                 rows.push((self.key(tree, id, &item), item.name, id));
             }
@@ -228,6 +259,7 @@ impl List {
     fn select(&mut self, row: usize) {
         self.cursor = row.min(self.rows.len().saturating_sub(1));
         self.follow = self.selected();
+        self.lost = None;
         self.keep_in_view();
     }
 

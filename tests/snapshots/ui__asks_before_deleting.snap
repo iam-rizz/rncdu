@@ -1,0 +1,28 @@
+---
+source: tests/ui.rs
+expression: screen.text()
+---
+ rncdu  /home/me/Documents                                   92.8 GiB  20 items
+─ Disk usage · largest first ───────────────────────────── 1 item not readable ─
+ > projects/                                      48.0 GiB   52% ██████████████
+   videos/                                        31.7 GiB   34% █████████▏
+   backup/                                        12.0 GiB   13% ███▍
+   notes.db                                        1.1 GiB    1% ▎
+   secret/                                    !    4.0 KiB   <1% ▏
+   todo.md  ┌ Delete permanently? ─────────────────────────────────┐
+   node_modu│ /home/me/Documents/projects/                         │
+            │ 48.0 GiB, 12 items inside                            │
+            │                                                      │
+            │ This cannot be undone.                               │
+            │ Whatever was added after the scan (5 minutes ago) is │
+            │ deleted as well.                                     │
+            │                                                      │
+            │                  [ No ]       Yes                    │
+            └──────────────────────────────────────────────────────┘
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────
+ ← → choose  ↵ confirm  Esc cancel

@@ -77,6 +77,9 @@ fn browse(cli: &Cli) -> Result<(), Box<dyn Error>> {
         }
     };
     let mut ui = Ui::new(&tree, look, size);
+    if cli.read_only {
+        ui.set_read_only();
+    }
     if scan.is_some() {
         let home = env::var_os("HOME").and_then(|home| Path::new(&home).canonicalize().ok());
         ui.set_home(home.map(|home| path_to_bytes(&home).into_owned()));

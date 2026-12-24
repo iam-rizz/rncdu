@@ -15,4 +15,4 @@ expression: "Screen::sized(100, 14).text()"
                                                                  │  web/                   12.4 GiB
                                                                  │  api/                    9.9 GiB
 ─────────────────────────────────────────────────────────────────┴──────────────────────────────────
- ↵ open  ← up  / filter  s n C M sort  a size type  i details  ? help  q quit
+ ↵ open  ← up  / filter  d delete  s n C M sort  i details  r rescan  a size type  ? help  q quit

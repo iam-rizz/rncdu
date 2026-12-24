@@ -1,11 +1,13 @@
 //! The interactive interface. Knows nothing about the filesystem or the clock.
 
+mod dialog;
 pub mod list;
 mod render;
 pub mod text;
 pub mod theme;
 
-use crate::tree::{Kind, NodeId, Tree};
+use crate::tree::{Kind, Moved, NodeId, Tree};
+use dialog::Dialog;
 use list::{List, SizeKind, SortKey};
 use ratatui::Frame;
 use ratatui::crossterm::event::{
@@ -13,6 +15,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::{Position, Rect};
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use theme::Theme;
 
 /// Directories with more items are expensive to sort on every frame.
@@ -34,6 +37,12 @@ pub struct Look {
 pub enum Action {
     Continue,
     Quit,
+    /// Scan the current directory again.
+    Rescan,
+    /// Delete an item. The user has confirmed it.
+    Delete(NodeId),
+    /// Stop deleting.
+    Stop,
 }
 
 /// Shown while a scan is running.
@@ -59,10 +68,14 @@ pub struct Ui {
     /// Replaced with `~` in paths.
     home: Option<Vec<u8>>,
     imported: bool,
+    read_only: bool,
+    /// When each directory was scanned. Applies to everything inside, too.
+    scans: HashMap<NodeId, i64>,
     progress: Option<Progress>,
+    /// Shown until the next key.
     message: Option<String>,
     editing: bool,
-    help: bool,
+    dialog: Option<Dialog>,
     /// Beside the list, on wide terminals.
     panel: bool,
     /// On top of the list, on narrow terminals.
@@ -80,10 +93,12 @@ impl Ui {
             list: List::new(tree.root(), size),
             home: None,
             imported: false,
+            read_only: false,
+            scans: HashMap::new(),
             progress: None,
             message: None,
             editing: false,
-            help: false,
+            dialog: None,
             panel: true,
             overlay: false,
             wide: false,
@@ -95,9 +110,24 @@ impl Ui {
         ui
     }
 
+    /// The directory whose contents are listed.
+    pub fn dir(&self) -> NodeId {
+        self.list.dir()
+    }
+
     /// Marks the data as loaded from a file.
     pub fn set_imported(&mut self) {
         self.imported = true;
+    }
+
+    /// Turns deleting off.
+    pub fn set_read_only(&mut self) {
+        self.read_only = true;
+    }
+
+    /// Notes when the scan of `dir` was complete.
+    pub fn set_scanned(&mut self, dir: NodeId, now: i64) {
+        self.scans.insert(dir, now);
     }
 
     pub fn set_home(&mut self, home: Option<Vec<u8>>) {
@@ -109,8 +139,66 @@ impl Ui {
         self.progress = progress;
     }
 
+    /// Shows a line of text until the next key.
     pub fn set_message(&mut self, message: String) {
         self.message = Some(message);
+    }
+
+    /// Shows something that must not be missed, in a window.
+    pub fn show_notice(&mut self, title: &'static str, text: String) {
+        self.dialog = Some(Dialog::Notice {
+            title,
+            text,
+            failures: Vec::new(),
+            more: 0,
+        });
+    }
+
+    /// Lists items that could not be deleted, with the reasons. There are `more` of them
+    /// than the listed ones.
+    pub fn show_failures(&mut self, text: String, failures: Vec<(Vec<u8>, String)>, more: u64) {
+        self.dialog = Some(Dialog::Notice {
+            title: "Not everything was deleted",
+            text,
+            failures,
+            more,
+        });
+    }
+
+    /// Shows how far a deletion is. Nothing else can be done until `finish_deleting`.
+    pub fn set_deleting(&mut self, removed: u64, path: Vec<u8>) {
+        let stopping = matches!(self.dialog, Some(Dialog::Deleting { stopping: true, .. }));
+        self.dialog = Some(Dialog::Deleting {
+            removed,
+            path,
+            stopping,
+        });
+    }
+
+    pub fn finish_deleting(&mut self) {
+        self.dialog = None;
+    }
+
+    /// Call before `dir` is cleared to be scanned again.
+    pub fn expect_rescan(&mut self, tree: &Tree, dir: NodeId) {
+        if dir == self.list.dir() {
+            self.list.expect_rescan(tree);
+        }
+    }
+
+    /// Call before `id` is removed from the tree.
+    pub fn forget(&mut self, id: NodeId) {
+        self.list.forget(id);
+    }
+
+    /// Call after the tree was compacted.
+    pub fn relocate(&mut self, tree: &Tree, moved: &Moved) {
+        self.list.relocate(moved, tree.root());
+        let scans = self.scans.iter();
+        self.scans = scans
+            .filter_map(|(&dir, &time)| Some((moved.get(dir)?, time)))
+            .collect();
+        self.refresh(tree);
     }
 
     /// Call after the tree has changed.
@@ -132,8 +220,12 @@ impl Ui {
     pub fn handle(&mut self, tree: &Tree, event: &Event) -> Action {
         let action = match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.key(tree, *key),
-            Event::Mouse(mouse) => {
-                self.mouse(tree, *mouse);
+            Event::Mouse(mouse) => self.mouse(tree, *mouse),
+            // Pasted text is only ever text, never commands.
+            Event::Paste(text) if self.editing && self.dialog.is_none() => {
+                let line = text.lines().next().unwrap_or_default();
+                let filter = format!("{}{line}", self.list.filter());
+                self.filter(tree, &filter);
                 Action::Continue
             }
             _ => Action::Continue,
@@ -149,9 +241,9 @@ impl Ui {
                 _ => Action::Continue,
             };
         }
-        if self.help {
-            self.help = false;
-            return Action::Continue;
+        self.message = None;
+        if self.dialog.is_some() {
+            return self.dialog_key(key.code);
         }
         let page = isize::try_from(self.list.height().saturating_sub(1).max(1)).unwrap_or(1);
         match key.code {
@@ -177,11 +269,12 @@ impl Ui {
             KeyCode::Char('/') => self.editing = true,
             KeyCode::Char('i') if self.wide => self.panel = !self.panel,
             KeyCode::Char('i') => self.overlay = !self.overlay,
-            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('r') => return self.rescan(),
+            KeyCode::Char('d') => self.ask_to_delete(tree),
+            KeyCode::Char('?') => self.dialog = Some(Dialog::Help),
             KeyCode::Char('q') => return Action::Quit,
             KeyCode::Esc if self.overlay && !self.wide => self.overlay = false,
             KeyCode::Esc if !self.list.filter().is_empty() => self.filter(tree, ""),
-            KeyCode::Esc => self.message = None,
             _ => {}
         }
         Action::Continue
@@ -237,12 +330,29 @@ impl Ui {
         }
     }
 
-    fn mouse(&mut self, tree: &Tree, mouse: MouseEvent) {
+    fn rescan(&mut self) -> Action {
+        let problem = if self.imported {
+            "Imported data cannot be scanned again"
+        } else if self.progress.is_some() {
+            "Please wait until the scan is complete"
+        } else {
+            return Action::Rescan;
+        };
+        self.set_message(problem.to_owned());
+        Action::Continue
+    }
+
+    fn mouse(&mut self, tree: &Tree, mouse: MouseEvent) -> Action {
         let at = Position::new(mouse.column, mouse.row);
+        if self.dialog.is_some() {
+            return match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => self.dialog_click(at),
+                _ => Action::Continue,
+            };
+        }
         match mouse.kind {
             MouseEventKind::ScrollUp => self.list.scroll(-WHEEL_ROWS),
             MouseEventKind::ScrollDown => self.list.scroll(WHEEL_ROWS),
-            MouseEventKind::Down(MouseButton::Left) if self.help => self.help = false,
             MouseEventKind::Down(MouseButton::Left)
                 if self.list_area.contains(at) && !self.overlay_area.contains(at) =>
             {
@@ -255,6 +365,7 @@ impl Ui {
             }
             _ => {}
         }
+        Action::Continue
     }
 
     /// The item that the detail panel describes: the selected one, or the directory

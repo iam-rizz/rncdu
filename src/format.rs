@@ -58,3 +58,9 @@ pub fn reason(err: &std::io::Error) -> String {
     let end = text.find(" (os error").unwrap_or(text.len());
     text[..end].to_owned()
 }
+
+/// A number of items in words.
+pub fn items(n: u64) -> String {
+    let plural = if n == 1 { "" } else { "s" };
+    format!("{} item{plural}", count(n))
+}

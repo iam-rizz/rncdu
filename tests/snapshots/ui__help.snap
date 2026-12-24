@@ -2,27 +2,27 @@
 source: tests/ui.rs
 expression: screen.text()
 ---
- rncdu  /home/me/Documents                                   92.8 GiB  20 items
-─ Disk usage · ┌ Help ──────────────────────────────────────────┐ not readable ─
- > projects/   │ ↵ l     open the directory                     │██████████████
-   videos/     │ ← h     go back up                             │█████████▏
-   backup/     │ j k     move, also with arrows and PgUp PgDn   │███▍
-   notes.db    │ s n     sort by size or name                   │▎
-   secret/     │ C M     sort by item count or time             │▏
-   todo.md     │         the same key again reverses the order  │▏
-   node_modules│ a       disk usage or apparent size            │
-               │ /       filter by name, Esc shows all again    │
-               │ i       show or hide the details               │
-               │ ?       this help                              │
-               │ q       quit                                   │
-               │                                                │
-               │ !       could not be read                      │
-               │ .       something inside could not be read     │
-               │ <       matches an exclude pattern             │
-               │ >       on another filesystem                  │
-               │ ^       kernel filesystem                      │
-               │ H       hardlink, counted once per directory   │
-               │ @       link or special file                   │
-               └────────────────────────────────────────────────┘
-────────────────────────────────────────────────────────────────────────────────
- ↵ open  ← up  / filter  s n C M sort  a size type  i details  ? help  q quit
+ rncdu  /hom┌ Help ────────────────────────────────────────────────┐B  20 items
+─ Disk usage│ ↵ l     open the directory                           │t readable ─
+ > projects/│ ← h     go back up                                   │███████████
+   videos/  │ j k     move, also with arrows and PgUp PgDn         │██████▏
+   backup/  │ s n     sort by size or name                         │▍
+   notes.db │ C M     sort by item count or time                   │
+   secret/  │         the same key again reverses the order        │
+   todo.md  │ a       disk usage or apparent size                  │
+   node_modu│ /       filter by name, Esc shows all again          │
+            │ i       show or hide the details                     │
+            │ r       scan this directory again                    │
+            │ d       delete the selected item                     │
+            │ ?       this help                                    │
+            │ q       quit                                         │
+            │                                                      │
+            │ !       could not be read                            │
+            │ .       something inside could not be read           │
+            │ <       matches an exclude pattern                   │
+            │ >       on another filesystem                        │
+            │ ^       kernel filesystem                            │
+            │ H       hardlink, counted once per directory         │
+            │ @       link or special file                         │
+────────────└──────────────────────────────────────────────────────┘────────────
+ any key close

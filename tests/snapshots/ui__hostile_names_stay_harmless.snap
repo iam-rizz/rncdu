@@ -13,4 +13,4 @@ expression: "Screen::new(tree, look(ThemeName::Dark), 80, 12).text()"
 
 
 ────────────────────────────────────────────────────────────────────────────────
- ↵ open  ← up  / filter  s n C M sort  a size type  i details  ? help  q quit
+ ↵ open  ← up  / filter  d delete  s n C M sort  i details  ? help  q quit

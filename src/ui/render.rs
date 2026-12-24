@@ -1,9 +1,10 @@
 //! Draws the interface.
 
 use super::Ui;
+use super::dialog::{Confirm, Dialog};
 use super::list::{SizeKind, SortKey};
 use super::text::{bar, clean, fit, width, wrap};
-use crate::format::{ago, count, size};
+use crate::format::{ago, count, items, reason, size};
 use crate::tree::{Flags, Item, Kind, NodeId, Tree};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -22,6 +23,9 @@ const PANEL_FROM: u16 = 100;
 const BAR_FROM: usize = 60;
 /// Header, footer and the two lines that separate them from the list.
 const CHROME: u16 = 4;
+const DIALOG_WIDTH: u16 = 56;
+/// Longer paths are shortened in the middle.
+const PATH_LINES: usize = 3;
 
 struct Symbols {
     horizontal: &'static str,
@@ -33,6 +37,7 @@ struct Symbols {
     dot: &'static str,
     enter: &'static str,
     left: &'static str,
+    sideways: &'static str,
     spinner: &'static [&'static str],
 }
 
@@ -46,6 +51,7 @@ const UNICODE: Symbols = Symbols {
     dot: "·",
     enter: "↵",
     left: "←",
+    sideways: "← →",
     spinner: &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"],
 };
 
@@ -68,6 +74,7 @@ const ASCII: Symbols = Symbols {
     dot: "-",
     enter: "Enter",
     left: "Left",
+    sideways: "Left Right",
     spinner: &["|", "/", "-", "\\"],
 };
 
@@ -77,6 +84,11 @@ pub(super) fn draw(ui: &mut Ui, tree: &Tree, now: i64, frame: &mut Frame<'_>) {
         let hint = format!("rncdu needs {MIN_WIDTH}x{MIN_HEIGHT}");
         center(frame.buffer_mut(), area, &["Terminal too small", &hint]);
         ui.list_area = Rect::ZERO;
+        // Nobody can answer a question that is not on the screen.
+        if let Some(Dialog::Confirm(confirm)) = &mut ui.dialog {
+            confirm.drawn = false;
+            confirm.buttons = Default::default();
+        }
         return;
     }
 
@@ -121,9 +133,12 @@ pub(super) fn draw(ui: &mut Ui, tree: &Tree, now: i64, frame: &mut Frame<'_>) {
         let inner = view.window(buf, ui.overlay_area, "Details");
         view.details(buf, inner);
     }
-    if ui.help {
-        view.help(buf, area);
-    } else if let Some(column) = cursor {
+    let answers = view.dialog(buf, area);
+    if let Some(Dialog::Confirm(confirm)) = &mut ui.dialog {
+        confirm.drawn = true;
+        confirm.buttons = answers.unwrap_or_default();
+    }
+    if let Some(column) = cursor.filter(|_| ui.dialog.is_none()) {
         let row = bottom + status.len() as u16;
         frame.set_cursor_position(Position::new(column.min(area.width - 1), row));
     }
@@ -225,9 +240,9 @@ impl<'a> View<'a> {
         let theme = &self.ui.look.theme;
         let dir = self.ui.list.dir();
         let item = self.tree.item(dir);
-        let items = self.tree.dir(dir).map_or(0, |dir| dir.items);
+        let inside = self.tree.dir(dir).map_or(0, |dir| dir.items);
         let total = size(self.ui.list.size().of(&item));
-        let items = format!("  {} items ", count(items));
+        let items = format!("  {} ", items(inside));
 
         let title = if full < BAR_FROM { " " } else { " rncdu  " };
         let imported = if self.ui.imported { "  imported" } else { "" };
@@ -494,9 +509,8 @@ impl<'a> View<'a> {
         if item.flags.contains(Flags::READ_ERROR) {
             notes.push(match self.tree.error_code(id) {
                 Some(code) => {
-                    let reason = std::io::Error::from_raw_os_error(code).to_string();
-                    let reason = reason.split(" (os error").next().unwrap_or_default();
-                    format!("Not readable: {reason}")
+                    let err = std::io::Error::from_raw_os_error(code);
+                    format!("Not readable: {}", reason(&err))
                 }
                 None => "Not readable".to_owned(),
             });
@@ -522,7 +536,10 @@ impl<'a> View<'a> {
     fn status(&self, full: usize) -> (Vec<Line<'static>>, Option<u16>) {
         let theme = &self.ui.look.theme;
         let mut lines = Vec::new();
-        if let Some(progress) = &self.ui.progress {
+        if let Some(message) = &self.ui.message {
+            let text = self.fit(message, full.saturating_sub(2));
+            lines.push(Line::styled(format!(" {text}"), theme.warn));
+        } else if let Some(progress) = &self.ui.progress {
             let root = self.tree.root();
             let items = self.tree.dir(root).map_or(0, |dir| dir.items);
             let total = size(self.ui.list.size().of(&self.tree.item(root)));
@@ -535,9 +552,6 @@ impl<'a> View<'a> {
                 Span::styled(text, theme.text),
                 Span::styled(path, theme.muted),
             ]));
-        } else if let Some(message) = &self.ui.message {
-            let text = self.fit(message, full.saturating_sub(2));
-            lines.push(Line::styled(format!(" {text}"), theme.warn));
         }
 
         let list = &self.ui.list;
@@ -567,27 +581,36 @@ impl<'a> View<'a> {
         let theme = &self.ui.look.theme;
         let (enter, left) = (self.symbols.enter, self.symbols.left);
         // The number is the order in which hints are given up when space runs out.
-        let hints: &[(u8, &'static str, &'static str)] = if self.ui.editing {
-            &[(0, enter, "keep"), (0, "Esc", "clear")]
-        } else {
-            &[
+        let mut hints: Vec<(u8, &'static str, &'static str)> = match &self.ui.dialog {
+            Some(Dialog::Confirm(_)) => vec![
+                (1, self.symbols.sideways, "choose"),
+                (0, enter, "confirm"),
+                (0, "Esc", "cancel"),
+            ],
+            Some(Dialog::Deleting { .. }) => vec![(0, "Esc", "stop")],
+            Some(_) => vec![(0, "any key", "close")],
+            None if self.ui.editing => vec![(0, enter, "keep"), (0, "Esc", "clear")],
+            None => vec![
                 (0, enter, "open"),
                 (0, left, "up"),
                 (1, "/", "filter"),
+                (1, "d", "delete"),
                 (2, "s n C M", "sort"),
-                (4, "a", "size type"),
                 (3, "i", "details"),
+                (4, "r", "rescan"),
+                (5, "a", "size type"),
                 (0, "?", "help"),
                 (0, "q", "quit"),
-            ]
+            ],
         };
+        hints.retain(|hint| self.is_possible(hint.1));
         let shown = |level: u8| hints.iter().filter(move |hint| hint.0 <= level);
         let needed = |level: u8| -> usize {
             shown(level)
                 .map(|(_, key, label)| width(key) + width(label) + 3)
                 .sum()
         };
-        let level = (0..=4).rev().find(|&l| needed(l) <= full).unwrap_or(0);
+        let level = (0..=5).rev().find(|&l| needed(l) <= full).unwrap_or(0);
         let mut spans = Vec::new();
         for (_, key, label) in shown(level) {
             spans.push(Span::styled(format!(" {key}"), theme.text));
@@ -596,12 +619,208 @@ impl<'a> View<'a> {
         Line::from(spans)
     }
 
+    /// Whether a key does anything here. Those that never do are not advertised.
+    fn is_possible(&self, key: &str) -> bool {
+        match key {
+            "d" => !self.ui.imported && !self.ui.read_only,
+            "r" => !self.ui.imported,
+            _ => true,
+        }
+    }
+
+    /// Draws the open window. Returns where the answers to a question are.
+    fn dialog(&self, buf: &mut Buffer, area: Rect) -> Option<[Rect; 2]> {
+        match self.ui.dialog.as_ref()? {
+            Dialog::Help => self.help(buf, area),
+            Dialog::Confirm(confirm) => return Some(self.confirm(buf, area, confirm)),
+            Dialog::Deleting {
+                removed,
+                path,
+                stopping,
+            } => {
+                let columns = Self::dialog_columns(area);
+                let state = if *stopping {
+                    "Stopping after the current item"
+                } else {
+                    "What is gone cannot be brought back"
+                };
+                let theme = &self.ui.look.theme;
+                let lines = [
+                    Line::styled(items(*removed) + " deleted", theme.text),
+                    Line::styled(self.fit(&self.text(path), columns), theme.muted),
+                    Line::default(),
+                    Line::styled(state, theme.muted),
+                ];
+                self.dialog_lines(buf, area, "Deleting", &lines);
+            }
+            Dialog::Notice {
+                title,
+                text,
+                failures,
+                more,
+            } => self.notice(buf, area, title, text, failures, *more),
+        }
+        None
+    }
+
+    /// Columns for text in a window in the middle of the screen.
+    fn dialog_columns(area: Rect) -> usize {
+        usize::from(area.width.min(DIALOG_WIDTH) - 4)
+    }
+
+    /// Draws a window with as many of the lines as fit. Returns the area inside it.
+    fn dialog_lines(
+        &self,
+        buf: &mut Buffer,
+        area: Rect,
+        title: &'static str,
+        lines: &[Line<'_>],
+    ) -> Rect {
+        let columns = Self::dialog_columns(area) as u16 + 4;
+        let rows = area.height.min(lines.len() as u16 + 2);
+        let window = Rect::new(
+            (area.width - columns) / 2,
+            (area.height - rows) / 2,
+            columns,
+            rows,
+        );
+        let inner = self.window(buf, window, title);
+        for (y, text) in (inner.y..inner.bottom()).zip(lines) {
+            buf.set_line(inner.x, y, text, inner.width);
+        }
+        inner
+    }
+
+    fn confirm(&self, buf: &mut Buffer, area: Rect, confirm: &Confirm) -> [Rect; 2] {
+        let theme = &self.ui.look.theme;
+        let columns = Self::dialog_columns(area);
+        let item = self.tree.item(confirm.id);
+        let is_dir = item.kind == Kind::Dir;
+
+        let mut path = self.path(&self.tree.path(confirm.id));
+        if is_dir {
+            path.push('/');
+        }
+        let mut lines = Vec::new();
+        let mut add = |text: &str, style: Style| {
+            lines.extend(
+                wrap(text, columns)
+                    .into_iter()
+                    .map(|l| Line::styled(l, style)),
+            );
+        };
+        // One column less, because the end of a line can stay empty when it is wrapped.
+        add(&self.fit(&path, (columns - 1) * PATH_LINES), theme.text);
+        let value = size(self.ui.list.size().of(&item));
+        let what = match self.tree.dir(confirm.id) {
+            _ if item.flags.is_uncounted() => "Not scanned, so the size is not known".to_owned(),
+            Some(dir) => format!("{value}, {} inside", items(dir.items)),
+            None => value,
+        };
+        add(&what, theme.muted);
+        add("", theme.text);
+        add("This cannot be undone.", theme.danger);
+        if confirm.unscanned {
+            let text = "Some items inside were excluded or not readable. They are deleted as \
+                        well, but not part of the size.";
+            add(text, theme.warn);
+        }
+        if confirm.mounted {
+            let text = "Something inside is on another filesystem. That stays.";
+            add(text, theme.warn);
+        }
+        if item.flags.contains(Flags::HARDLINK) {
+            let text = "Other hardlinks to this file keep its data on the disk.";
+            add(text, theme.warn);
+        }
+        if is_dir {
+            let when = match self.ui.scanned(self.tree, confirm.id) {
+                Some(then) => format!(" ({})", ago(self.now, then)),
+                None => String::new(),
+            };
+            let text = format!("Whatever was added after the scan{when} is deleted as well.");
+            add(&text, theme.text);
+        }
+
+        // The answers are always visible, whatever else has to go.
+        let room = usize::from(area.height).saturating_sub(4);
+        if lines.len() > room {
+            lines.retain(|line| line.width() > 0);
+            lines.truncate(room);
+        }
+        lines.push(Line::default());
+        lines.push(Line::default());
+        let inner = self.dialog_lines(buf, area, "Delete permanently?", &lines);
+
+        let y = inner.bottom() - 1;
+        let mut button = |x: u16, label: &str, chosen: bool| {
+            let text = if chosen {
+                format!("[ {label} ]")
+            } else {
+                format!("  {label}  ")
+            };
+            let style = if chosen {
+                theme.text.patch(theme.selection)
+            } else {
+                theme.muted
+            };
+            buf.set_string(x, y, &text, style);
+            Rect::new(x, y, width(&text) as u16, 1)
+        };
+        let middle = inner.x + inner.width / 2;
+        [
+            button(middle - 9, "No", !confirm.yes),
+            button(middle + 2, "Yes", confirm.yes),
+        ]
+    }
+
+    fn notice(
+        &self,
+        buf: &mut Buffer,
+        area: Rect,
+        title: &'static str,
+        text: &str,
+        failures: &[(Vec<u8>, String)],
+        more: u64,
+    ) {
+        let theme = &self.ui.look.theme;
+        let columns = Self::dialog_columns(area);
+        let mut lines: Vec<_> = wrap(text, columns)
+            .into_iter()
+            .map(|part| Line::styled(part, theme.text))
+            .collect();
+        if !failures.is_empty() {
+            lines.push(Line::default());
+            // The frame, and one line for what does not fit.
+            let room = usize::from(area.height).saturating_sub(lines.len() + 3);
+            for (path, reason) in failures.iter().take(room) {
+                let reason = self.fit(reason, columns / 2);
+                let room = columns - width(&reason) - 2;
+                let path = self.fit(&self.text(path), room);
+                let gap = columns - width(&path) - width(&reason);
+                lines.push(Line::from(vec![
+                    Span::styled(path, theme.text),
+                    Span::raw(" ".repeat(gap)),
+                    Span::styled(reason, theme.warn),
+                ]));
+            }
+            let more = more + failures.len().saturating_sub(room) as u64;
+            if more > 0 {
+                lines.push(Line::styled(
+                    format!("and {} more", count(more)),
+                    theme.muted,
+                ));
+            }
+        }
+        self.dialog_lines(buf, area, title, &lines);
+    }
+
     fn help(&self, buf: &mut Buffer, area: Rect) {
         let theme = &self.ui.look.theme;
         let (enter, left) = (self.symbols.enter, self.symbols.left);
         let open = format!("{enter} l");
         let up = format!("{left} h");
-        let keys: [(&str, &str); 11] = [
+        let keys: [(&str, &str); 13] = [
             (&open, "open the directory"),
             (&up, "go back up"),
             ("j k", "move, also with arrows and PgUp PgDn"),
@@ -611,6 +830,8 @@ impl<'a> View<'a> {
             ("a", "disk usage or apparent size"),
             ("/", "filter by name, Esc shows all again"),
             ("i", "show or hide the details"),
+            ("r", "scan this directory again"),
+            ("d", "delete the selected item"),
             ("?", "this help"),
             ("q", "quit"),
         ];
@@ -630,22 +851,11 @@ impl<'a> View<'a> {
                 Span::styled(text.to_owned(), theme.text),
             ])
         };
-        let mut lines: Vec<_> = keys.iter().map(|(key, text)| entry(key, text)).collect();
+        let keys = keys.iter().filter(|(key, _)| self.is_possible(key));
+        let mut lines: Vec<_> = keys.map(|(key, text)| entry(key, text)).collect();
         lines.push(Line::default());
         lines.extend(flags.iter().map(|(flag, text)| entry(flag, text)));
-
-        let columns = area.width.min(50);
-        let rows = area.height.min(lines.len() as u16 + 2);
-        let window = Rect::new(
-            (area.width - columns) / 2,
-            (area.height - rows) / 2,
-            columns,
-            rows,
-        );
-        let inner = self.window(buf, window, "Help");
-        for (y, text) in (inner.y..inner.bottom()).zip(&lines) {
-            buf.set_line(inner.x, y, text, inner.width);
-        }
+        self.dialog_lines(buf, area, "Help", &lines);
     }
 
     /// Draws an empty window and returns the area inside it.

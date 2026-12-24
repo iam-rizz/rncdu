@@ -161,7 +161,9 @@ fn check(t: &Tree) -> Result<(), TestCaseError> {
         for child in t.children(id) {
             prop_assert_eq!(t.parent(child), Some(id));
             let flags = t.item(child).flags;
-            items += 1 + t.dir(child).map_or(0, |d| d.items);
+            if !flags.is_uncounted() {
+                items += 1 + t.dir(child).map_or(0, |d| d.items);
+            }
             incomplete |= flags.contains(Flags::READ_ERROR) || flags.contains(Flags::SUB_ERROR);
             stack.push(child);
         }
@@ -196,12 +198,18 @@ proptest! {
             let parent = dirs[pick.index(dirs.len())];
             match op {
                 0..4 => { t.add(parent, b"d", &dir(n)).unwrap(); }
-                4..6 => { t.add(parent, b"f", &file(n * 10, n)).unwrap(); }
+                4..6 => {
+                    let mut meta = file(n * 10, n);
+                    for (bit, flag) in [(1, Flags::READ_ERROR), (2, Flags::EXCLUDED)] {
+                        if n & bit != 0 {
+                            meta.flags.insert(flag);
+                        }
+                    }
+                    t.add(parent, b"f", &meta).unwrap();
+                }
                 6..15 => { t.add(parent, b"l", &link(n, n * 1000)).unwrap(); }
                 15 => {
-                    if !t.item(parent).flags.contains(Flags::READ_ERROR) {
-                        t.mark_error(parent, Some(13));
-                    }
+                    t.mark_error(parent, Some(13));
                 }
                 16..18 => {
                     let children: Vec<_> = t.children(parent).collect();

@@ -6,6 +6,7 @@ use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{LocalModes, Winsize, tcgetattr, tcsetwinsize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::{Arc, Mutex};
@@ -71,6 +72,11 @@ impl Session {
 
     fn output(&self) -> String {
         String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
+    }
+
+    /// Forgets what was printed so far.
+    fn clear(&self) {
+        self.output.lock().unwrap().clear();
     }
 
     fn wait_for(&self, text: &str) {
@@ -164,4 +170,160 @@ fn an_unreadable_root_never_opens_the_interface() {
     assert_eq!(session.exit().code(), Some(1));
     session.wait_for("rncdu: missing: No such file or directory");
     assert!(!session.output().contains("\x1b[?1049h"));
+}
+
+#[test]
+fn deletes_only_after_a_yes() {
+    let tmp = fixture();
+    fs::write(tmp.path().join("data/zzz.txt"), "x").unwrap();
+    let inner = tmp.path().join("data/aaaa");
+    let mut session = Session::start(&["data"], tmp.path());
+    session.wait_for("aaaa/");
+    session.press("d");
+    session.wait_for("permanently?");
+    session.press("\r");
+    // Not Esc: followed by another key at once, that would be Alt and the key.
+    for key in ["d", "n", "j", "k", "a"] {
+        session.press(key);
+    }
+    // The window is closed. Otherwise the next one would not print anything new.
+    session.wait_for("Apparent");
+    assert!(inner.exists());
+
+    session.clear();
+    session.press("d");
+    session.wait_for("permanently?");
+    session.press("y");
+    session.wait_for("Deleted");
+    assert!(!inner.exists());
+    assert!(tmp.path().join("data/zzz.txt").exists());
+
+    // The next item took its place.
+    session.clear();
+    session.press("d");
+    session.wait_for("permanently?");
+    session.press("\t\r");
+    session.wait_for("Empty");
+    assert!(!tmp.path().join("data/zzz.txt").exists());
+    session.press("q");
+    assert!(session.exit().success());
+    assert!(tmp.path().join("data").exists());
+}
+
+#[test]
+fn read_only_deletes_nothing() {
+    let tmp = fixture();
+    let mut session = Session::start(&["-r", "data"], tmp.path());
+    session.wait_for("aaaa/");
+    session.press("d");
+    session.wait_for("turned");
+    session.press("y\r");
+    session.press("q");
+    assert!(session.exit().success());
+    assert!(tmp.path().join("data/aaaa/movie.mkv").exists());
+}
+
+#[test]
+fn refuses_what_changed_and_finds_it_again() {
+    let tmp = fixture();
+    let inner = tmp.path().join("data/aaaa");
+    let mut session = Session::start(&["data"], tmp.path());
+    session.wait_for("aaaa/");
+    fs::rename(&inner, tmp.path().join("old")).unwrap();
+    fs::create_dir(&inner).unwrap();
+    fs::write(inner.join("document"), "x").unwrap();
+
+    session.press("d");
+    session.wait_for("permanently?");
+    session.press("y");
+    session.wait_for("Changed");
+    assert!(inner.join("document").exists());
+
+    session.press(" ");
+    session.clear();
+    session.press("r");
+    session.wait_for("aaaa/");
+    session.press("\r");
+    session.wait_for("document");
+    session.press("q");
+    assert!(session.exit().success());
+}
+
+#[test]
+fn shows_what_is_left_after_a_failure() {
+    let tmp = fixture();
+    let locked = tmp.path().join("data/aaaa/locked");
+    fs::create_dir(&locked).unwrap();
+    fs::write(locked.join("kept"), "x").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+    if fs::write(locked.join("test"), "x").is_ok() {
+        // Permissions do not apply to root.
+        return;
+    }
+    let mut session = Session::start(&["data"], tmp.path());
+    session.wait_for("aaaa/");
+    session.press("d");
+    session.wait_for("permanently?");
+    session.press("y");
+    session.wait_for("denied");
+    assert!(!tmp.path().join("data/aaaa/movie.mkv").exists());
+    assert!(locked.join("kept").exists());
+
+    session.press(" ");
+    session.clear();
+    session.press("\r");
+    session.wait_for("locked");
+    assert!(
+        !session.output().contains("movie"),
+        "the directory was scanned again"
+    );
+    session.press("q");
+    assert!(session.exit().success());
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// A paste is not a series of key presses.
+#[test]
+fn pasting_deletes_nothing() {
+    let tmp = fixture();
+    let mut session = Session::start(&["data"], tmp.path());
+    session.wait_for("aaaa/");
+    assert!(session.output().contains("\x1b[?2004h"));
+    session.press("\x1b[200~dyd\ry\x1b[201~");
+    session.press("\r");
+    session.wait_for("movie.mkv");
+    session.press("q");
+    assert!(session.exit().success());
+    session.wait_for("\x1b[?2004l");
+    assert!(tmp.path().join("data/aaaa/movie.mkv").exists());
+}
+
+#[test]
+fn quitting_stops_a_deletion() {
+    let tmp = fixture();
+    let many = tmp.path().join("data/many");
+    for dir in 0..200 {
+        let dir = many.join(dir.to_string());
+        fs::create_dir_all(&dir).unwrap();
+        for file in 0..200 {
+            fs::write(dir.join(file.to_string()), "").unwrap();
+        }
+    }
+    let mut session = Session::start(&["-t", "2", "data"], tmp.path());
+    session.wait_for("many/");
+    session.press("/many\r");
+    session.wait_for("1 of 2");
+    session.press("d");
+    // As long as the scan is running, it only says so.
+    while !session.output().contains("permanently?") {
+        thread::sleep(Duration::from_millis(5));
+        session.press("d");
+    }
+    session.press("y");
+    session.press("\x03");
+    assert!(session.exit().success());
+    assert!(session.is_normal());
+    let left = fs::read_dir(&many).map_or(0, |dir| dir.count());
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(fs::read_dir(&many).map_or(0, |dir| dir.count()), left);
 }

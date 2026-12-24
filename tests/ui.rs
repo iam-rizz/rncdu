@@ -543,3 +543,358 @@ fn mono_uses_no_colors() {
         assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
     }
 }
+
+/// Opens the question for the item whose name contains `name`.
+fn ask(screen: &mut Screen, name: &str) {
+    screen.type_text(&format!("/{name}"));
+    screen.press(KeyCode::Enter);
+    screen.press(KeyCode::Char('d'));
+}
+
+/// Where `text` is on the screen.
+fn position(screen: &Screen, text: &str) -> (u16, u16) {
+    let lines = screen.lines();
+    let (y, line) = lines
+        .iter()
+        .enumerate()
+        .find(|(_, l)| l.contains(text))
+        .unwrap();
+    let x = rncdu::ui::text::width(&line[..line.find(text).unwrap()]);
+    (x as u16, y as u16)
+}
+
+#[test]
+fn asks_before_deleting() {
+    let mut screen = Screen::sized(80, 24);
+    screen.ui.set_scanned(screen.tree.root(), NOW - 300);
+    screen.press(KeyCode::Char('d'));
+    assert_snapshot!(screen.text());
+
+    // The answer is no, until something else is chosen.
+    assert_eq!(screen.press(KeyCode::Enter), Action::Continue);
+    assert!(!screen.text().contains("Delete permanently?"));
+}
+
+#[test]
+fn asks_on_the_smallest_screen() {
+    let mut screen = Screen::sized(40, 10);
+    screen.ui.set_scanned(screen.tree.root(), NOW - 300);
+    screen.press(KeyCode::Char('d'));
+    assert_snapshot!(screen.text());
+}
+
+#[test]
+fn ways_to_say_yes() {
+    let projects = child(&demo(), "projects");
+    for keys in [
+        &[KeyCode::Char('y')][..],
+        &[KeyCode::Right, KeyCode::Enter],
+        &[KeyCode::Tab, KeyCode::Enter],
+        &[KeyCode::Left, KeyCode::Char('l'), KeyCode::Enter],
+    ] {
+        let mut screen = Screen::sized(80, 24);
+        screen.press(KeyCode::Char('d'));
+        let (last, first) = keys.split_last().unwrap();
+        for &key in first {
+            assert_eq!(screen.press(key), Action::Continue);
+        }
+        assert_eq!(screen.press(*last), Action::Delete(projects), "{keys:?}");
+    }
+}
+
+#[test]
+fn ways_to_say_no() {
+    for keys in [
+        &[KeyCode::Enter][..],
+        &[KeyCode::Esc],
+        &[KeyCode::Char('n')],
+        &[KeyCode::Char('q')],
+        &[KeyCode::Right, KeyCode::Left, KeyCode::Enter],
+        &[KeyCode::Tab, KeyCode::Tab, KeyCode::Enter],
+        &[KeyCode::Right, KeyCode::Esc],
+        // These do nothing at all here.
+        &[
+            KeyCode::Char('d'),
+            KeyCode::Down,
+            KeyCode::Char('Y'),
+            KeyCode::Char(' '),
+            KeyCode::Enter,
+        ],
+    ] {
+        let mut screen = Screen::sized(80, 24);
+        screen.press(KeyCode::Char('d'));
+        for &key in keys {
+            assert!(screen.text().contains("Delete permanently?"), "{keys:?}");
+            assert_eq!(screen.press(key), Action::Continue, "{keys:?}");
+        }
+        assert!(!screen.text().contains("Delete permanently?"), "{keys:?}");
+        assert_eq!(screen.selected(), "projects/", "still selected");
+    }
+}
+
+#[test]
+fn answers_can_be_clicked() {
+    let projects = child(&demo(), "projects");
+    let mut screen = Screen::sized(80, 24);
+    screen.press(KeyCode::Char('d'));
+    let (no, yes) = (position(&screen, "[ No ]"), position(&screen, "Yes"));
+    for (x, y) in [(0, 0), (10, 5), (no.0 - 2, no.1), (yes.0, yes.1 - 1)] {
+        screen.click(x, y);
+        assert!(screen.text().contains("Delete permanently?"), "{x},{y}");
+    }
+    screen.click(no.0 + 2, no.1);
+    assert!(!screen.text().contains("Delete permanently?"));
+
+    screen.press(KeyCode::Char('d'));
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: yes.0,
+        row: yes.1,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert_eq!(screen.event(Event::Mouse(click)), Action::Delete(projects));
+}
+
+/// Keys that were typed before the question was on the screen are no answer to it.
+#[test]
+fn nobody_answers_a_question_they_have_not_seen() {
+    let key = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    let mut screen = Screen::sized(80, 24);
+    for event in [key('d'), key('y')] {
+        let action = screen.ui.handle(&screen.tree, &event);
+        assert_eq!(action, Action::Continue);
+    }
+    screen.terminal.backend_mut().resize(30, 5);
+    screen.draw();
+    assert_eq!(screen.press(KeyCode::Char('y')), Action::Continue);
+    screen.terminal.backend_mut().resize(80, 24);
+    screen.draw();
+    assert!(screen.text().contains("Delete permanently?"));
+
+    let mut screen = Screen::sized(80, 24);
+    assert_eq!(
+        screen.event(Event::Paste("dy".to_owned())),
+        Action::Continue
+    );
+    assert!(!screen.text().contains("Delete permanently?"));
+}
+
+#[test]
+fn pasted_text_goes_into_the_filter() {
+    let mut screen = Screen::sized(80, 14);
+    screen.press(KeyCode::Char('/'));
+    screen.event(Event::Paste("notes\nq".to_owned()));
+    assert!(screen.text().contains("Filter: notes  1 of 7"));
+}
+
+#[test]
+fn warns_about_what_was_not_scanned() {
+    let mut tree = demo();
+    let (root, backup) = (tree.root(), child(&tree, "backup"));
+    tree.add(backup, b"skipped", &flagged(dir(HOUR), Flags::EXCLUDED))
+        .unwrap();
+    let videos = child(&tree, "videos");
+    tree.add(
+        videos,
+        b"nas",
+        &Meta {
+            dev: 5,
+            ..dir(HOUR)
+        },
+    )
+    .unwrap();
+    let link = Meta {
+        nlink: 2,
+        ino: 9,
+        ..meta(Kind::File, 5000, HOUR)
+    };
+    tree.add(root, b"linked", &link).unwrap();
+    let mut screen = Screen::new(tree, look(ThemeName::Dark), 80, 24);
+
+    let excluded = "Some items inside were excluded or not readable";
+    let elsewhere = "Something inside is on another filesystem";
+    let unknown = "Not scanned, so the size is not known";
+    let links = "Other hardlinks to this file keep its data";
+    for (name, expected) in [
+        ("backup", Some(excluded)),
+        ("secret", Some(excluded)),
+        ("videos", Some(elsewhere)),
+        ("node_modules", Some(unknown)),
+        ("linked", Some(links)),
+        ("projects", None),
+        ("todo", None),
+    ] {
+        ask(&mut screen, name);
+        let text = screen.text();
+        assert!(text.contains("Delete permanently?"), "{name}");
+        for note in [excluded, elsewhere, unknown, links] {
+            assert_eq!(
+                text.contains(note),
+                expected == Some(note),
+                "{name}: {note}"
+            );
+        }
+        screen.press(KeyCode::Esc);
+        screen.press(KeyCode::Esc);
+    }
+}
+
+#[test]
+fn explains_why_something_cannot_be_deleted() {
+    fn message(mut screen: Screen, key: char) -> String {
+        assert_eq!(screen.press(KeyCode::Char(key)), Action::Continue);
+        assert!(!screen.text().contains("Delete permanently?"));
+        let line = screen.lines()[12].trim().to_owned();
+        screen.press(KeyCode::Down);
+        assert!(!screen.text().contains(&line), "gone with the next key");
+        line
+    }
+    let screen = || Screen::sized(80, 14);
+
+    let mut imported = screen();
+    imported.ui.set_imported();
+    assert_eq!(message(imported, 'd'), "Imported data cannot be deleted");
+    let mut imported = screen();
+    imported.ui.set_imported();
+    assert_eq!(
+        message(imported, 'r'),
+        "Imported data cannot be scanned again"
+    );
+
+    let mut read_only = screen();
+    read_only.ui.set_read_only();
+    read_only.draw();
+    assert!(!read_only.lines()[13].contains("delete"), "not advertised");
+    assert_eq!(message(read_only, 'd'), "Deleting is turned off by -r");
+
+    for key in ['d', 'r'] {
+        let mut scanning = screen();
+        scanning.ui.set_progress(Some(Progress::default()));
+        assert_eq!(
+            message(scanning, key),
+            "Please wait until the scan is complete"
+        );
+    }
+
+    for meta in [
+        flagged(dir(HOUR), Flags::OTHER_FS),
+        flagged(dir(HOUR), Flags::KERNFS),
+        Meta {
+            dev: 5,
+            ..dir(HOUR)
+        },
+    ] {
+        let mut tree = empty_tree();
+        tree.add(tree.root(), b"mnt", &meta).unwrap();
+        let screen = Screen::new(tree, look(ThemeName::Dark), 80, 14);
+        assert!(message(screen, 'd').starts_with("This is on another filesystem"));
+    }
+
+    let mut empty = Screen::new(empty_tree(), look(ThemeName::Dark), 80, 14);
+    assert_eq!(empty.press(KeyCode::Char('d')), Action::Continue);
+    assert!(!empty.text().contains("Delete"));
+}
+
+#[test]
+fn rescans_only_on_request() {
+    let mut screen = Screen::sized(80, 14);
+    assert_eq!(screen.press(KeyCode::Char('r')), Action::Rescan);
+    screen.ui.set_read_only();
+    assert_eq!(
+        screen.press(KeyCode::Char('r')),
+        Action::Rescan,
+        "only reads"
+    );
+}
+
+#[test]
+fn deleting() {
+    let mut screen = Screen::sized(80, 24);
+    screen
+        .ui
+        .set_deleting(12_345, b"projects/web/node_modules/\x1b[31m".to_vec());
+    screen.draw();
+    assert_snapshot!(screen.text());
+    for key in ['q', 'y', 'd', 'r'] {
+        assert_eq!(screen.press(KeyCode::Char(key)), Action::Continue);
+    }
+    assert_eq!(screen.press(KeyCode::Esc), Action::Stop);
+    assert!(screen.text().contains("Stopping after the current item"));
+    screen.ui.set_deleting(12_346, b"projects/web".to_vec());
+    screen.draw();
+    assert!(screen.text().contains("Stopping"), "still stopping");
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(screen.event(Event::Key(ctrl_c)), Action::Quit);
+    screen.ui.finish_deleting();
+    screen.draw();
+    assert!(!screen.text().contains("Deleting"));
+}
+
+#[test]
+fn lists_what_could_not_be_deleted() {
+    let failure = |n: usize| {
+        let path = format!("projects/web/node_modules/package-{n}/\x1b]0;evil\x07/index.js");
+        (path.into_bytes(), "Permission denied".to_owned())
+    };
+    let mut screen = Screen::sized(80, 14);
+    let text = "2,000 items deleted, 140 could not be deleted.".to_owned();
+    screen
+        .ui
+        .show_failures(text, (0..100).map(failure).collect(), 40);
+    screen.draw();
+    assert_snapshot!(screen.text());
+    screen.press(KeyCode::Char('d'));
+    assert!(
+        !screen.text().contains("Not everything"),
+        "any key closes it"
+    );
+    assert!(
+        !screen.text().contains("Delete permanently?"),
+        "and does nothing else"
+    );
+}
+
+#[test]
+fn the_next_item_is_selected_after_deleting() {
+    let mut screen = Screen::sized(80, 14);
+    for (name, next) in [("videos", "backup/"), ("node_modules", "todo.md")] {
+        let id = child(&screen.tree, name);
+        while screen.selected().trim_end_matches('/') != name {
+            screen.press(KeyCode::Down);
+        }
+        screen.ui.forget(id);
+        screen.tree.remove(id);
+        screen.ui.refresh(&screen.tree);
+        screen.draw();
+        assert_eq!(screen.selected(), next);
+    }
+}
+
+#[test]
+fn the_selection_survives_a_rescan() {
+    let mut screen = Screen::sized(80, 14);
+    screen.press(KeyCode::Down);
+    screen.press(KeyCode::Down);
+    assert_eq!(screen.selected(), "backup/");
+    let root = screen.tree.root();
+    screen.ui.set_scanned(root, NOW - 60);
+    screen.ui.expect_rescan(&screen.tree, root);
+    screen.tree.clear(root, &dir(0));
+    let moved = screen.tree.compact();
+    screen.ui.relocate(&screen.tree, &moved);
+    screen.draw();
+    assert!(screen.text().contains("Empty directory"));
+
+    for (name, size) in [
+        ("projects", GIB),
+        ("new", 2 * GIB),
+        ("backup", MIB),
+        ("z", 1),
+    ] {
+        let file = meta(Kind::File, size, HOUR);
+        screen.tree.add(root, name.as_bytes(), &file).unwrap();
+        screen.ui.refresh(&screen.tree);
+    }
+    screen.draw();
+    assert_eq!(screen.selected(), "backup");
+}

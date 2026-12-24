@@ -15,4 +15,4 @@ expression: screen.text()
                                                                  |  web/                   12.4 GiB
 -----------------------------------------------------------------+----------------------------------
  | Scanning  20 items  92.8 GiB
- Enter open  Left up  / filter  s n C M sort  a size type  i details  ? help  q quit
+ Enter open  Left up  / filter  d delete  s n C M sort  i details  r rescan  ? help  q quit

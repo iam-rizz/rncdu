@@ -35,6 +35,10 @@ pub struct Cli {
     #[arg(short = 'f', value_name = "FILE")]
     pub import: Option<PathBuf>,
 
+    /// Turn deleting off
+    #[arg(short = 'r', long, overrides_with = "read_only")]
+    pub read_only: bool,
+
     /// Start with apparent sizes instead of disk usage
     #[arg(long)]
     pub apparent_size: bool,
