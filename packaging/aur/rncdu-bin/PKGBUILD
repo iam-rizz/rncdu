@@ -1,0 +1,22 @@
+# Maintainer: iam-rizz <rizky at zxc dot co dot id>
+
+pkgname=rncdu-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Fast disk usage analyzer for the terminal, compatible with ncdu (static binary)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/iam-rizz/rncdu"
+license=('MIT')
+provides=('rncdu')
+conflicts=('rncdu')
+source_x86_64=("$url/releases/download/v$pkgver/rncdu-$pkgver-x86_64-unknown-linux-musl.tar.gz")
+source_aarch64=("$url/releases/download/v$pkgver/rncdu-$pkgver-aarch64-unknown-linux-musl.tar.gz")
+sha256sums_x86_64=('SKIP')  # Filled in by scripts/aur.sh.
+sha256sums_aarch64=('SKIP')
+
+package() {
+  cd "rncdu-$pkgver-$CARCH-unknown-linux-musl"
+  install -Dm755 rncdu -t "$pkgdir/usr/bin/"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
+  install -Dm644 README.md CHANGELOG.md -t "$pkgdir/usr/share/doc/$pkgname/"
+}

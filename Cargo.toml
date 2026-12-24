@@ -9,7 +9,7 @@ repository = "https://github.com/iam-rizz/rncdu"
 readme = "README.md"
 keywords = ["disk-usage", "ncdu", "du", "filesystem", "terminal"]
 categories = ["command-line-utilities", "filesystem"]
-exclude = ["/.github"]
+exclude = ["/.github", "/packaging"]
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
@@ -33,3 +33,4 @@ expect_used = "deny"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+strip = true

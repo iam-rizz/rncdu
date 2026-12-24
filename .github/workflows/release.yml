@@ -1,0 +1,112 @@
+# Builds the packages and tests them on several distributions. A tag such as v0.1.0
+# also publishes them as a GitHub release; a manual run is a rehearsal.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  NFPM_VERSION: v2.49.2
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+      - run: rustup default stable
+      - run: cargo test --locked
+      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binary-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/rncdu
+          if-no-files-found: error
+
+  package:
+    name: Package
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: binaries
+      - name: Check that the tag matches the version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match version $version" >&2
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@$NFPM_VERSION
+      - name: Build the packages
+        run: |
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            scripts/package.sh "$VERSION" "$target" "binaries/binary-$target/rncdu" dist
+          done
+          cd dist && sha256sum * | tee /tmp/SHA256SUMS && mv /tmp/SHA256SUMS .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: dist
+          if-no-files-found: error
+
+  test:
+    name: Install (${{ matrix.runner }})
+    needs: package
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            images: deb=debian:stable-slim deb=ubuntu:latest rpm=fedora:latest pacman=archlinux:base
+          # Arch Linux has no official image for ARM.
+          - runner: ubuntu-24.04-arm
+            images: deb=debian:stable-slim deb=ubuntu:latest rpm=fedora:latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+          path: dist
+      - run: scripts/test-packages.sh dist ${{ matrix.images }}
+
+  publish:
+    name: Publish
+    needs: test
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+          path: dist
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          scripts/release-notes.sh "$version" > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --verify-tag --title "rncdu $version" --notes-file notes.md
