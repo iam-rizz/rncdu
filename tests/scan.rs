@@ -137,6 +137,54 @@ fn unreadable_directories_are_flagged() {
     assert_eq!(tree.error_code(find_id(&tree, "a/locked")), Some(13));
 }
 
+/// Messages are reused, so nothing of one directory may show up in another.
+#[test]
+fn directories_do_not_leak_into_each_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let locked = |n: usize| n.is_multiple_of(5);
+    let path = |n: usize| tmp.path().join(format!("d{n}"));
+    for n in 0..200 {
+        fs::create_dir(path(n)).unwrap();
+        for file in 0..n % 9 {
+            fs::write(path(n).join(format!("{n}-{file}")), "").unwrap();
+        }
+        if locked(n) {
+            fs::set_permissions(path(n), Permissions::from_mode(0o000)).unwrap();
+        }
+    }
+    let is_root = fs::read_dir(path(0)).is_ok();
+    let trees = [NonZeroUsize::MIN, NonZeroUsize::new(8).unwrap()].map(|threads| {
+        scan_with(
+            tmp.path(),
+            ScanOptions {
+                threads,
+                ..ScanOptions::default()
+            },
+        )
+    });
+    for n in 0..200 {
+        fs::set_permissions(path(n), Permissions::from_mode(0o755)).unwrap();
+    }
+    if is_root {
+        return; // Root may read everything, so no directory fails.
+    }
+    for tree in &trees {
+        for n in 0..200 {
+            let dir = find_id(tree, &format!("d{n}"));
+            let failed = tree.item(dir).flags.contains(Flags::READ_ERROR);
+            assert_eq!(failed, locked(n), "d{n}");
+            let names: Vec<_> = tree.children(dir).map(|id| tree.item(id).name).collect();
+            let files = if locked(n) { 0 } else { n % 9 };
+            assert_eq!(names.len(), files, "d{n}");
+            assert!(
+                names
+                    .iter()
+                    .all(|name| name.starts_with(format!("{n}-").as_bytes()))
+            );
+        }
+    }
+}
+
 #[test]
 fn paths_beyond_path_max_are_scanned() {
     let tmp = tempfile::tempdir().unwrap();

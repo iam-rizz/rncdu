@@ -1,9 +1,9 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use rncdu::platform;
+use rncdu::platform::{self, DirBuffer};
 use rncdu::tree::Kind;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::ops::ControlFlow;
 use std::os::unix::fs::{MetadataExt, symlink};
@@ -16,7 +16,7 @@ fn lists_entries_with_metadata() {
     symlink("nowhere", tmp.path().join("link")).unwrap();
 
     let mut seen = BTreeMap::new();
-    platform::read_dir(tmp.path(), |name, meta| {
+    platform::read_dir(tmp.path(), &mut DirBuffer::default(), |name, meta| {
         seen.insert(name.to_vec(), meta.unwrap());
         ControlFlow::Continue(())
     })
@@ -34,6 +34,28 @@ fn lists_entries_with_metadata() {
     assert_eq!(seen[b"link".as_slice()].kind, Kind::Other);
 }
 
+/// The buffer holds about 1000 of these names, so this also covers refilling it.
+#[test]
+fn a_reused_buffer_lists_each_directory_correctly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut buffer = DirBuffer::default();
+    for (dir, files) in [("many", 3000), ("few", 2), ("none", 0)] {
+        let path = tmp.path().join(dir);
+        fs::create_dir(&path).unwrap();
+        for n in 0..files {
+            fs::write(path.join(format!("{dir}-{n}")), "").unwrap();
+        }
+        let mut names = BTreeSet::new();
+        platform::read_dir(&path, &mut buffer, |name, _| {
+            names.insert(String::from_utf8(name.to_vec()).unwrap());
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        let expected: BTreeSet<_> = (0..files).map(|n| format!("{dir}-{n}")).collect();
+        assert_eq!(names, expected);
+    }
+}
+
 #[test]
 fn stops_when_asked() {
     let tmp = tempfile::tempdir().unwrap();
@@ -41,7 +63,7 @@ fn stops_when_asked() {
         fs::write(tmp.path().join(n.to_string()), "").unwrap();
     }
     let mut count = 0;
-    platform::read_dir(tmp.path(), |_, _| {
+    platform::read_dir(tmp.path(), &mut DirBuffer::default(), |_, _| {
         count += 1;
         ControlFlow::Break(())
     })
@@ -55,7 +77,12 @@ fn does_not_list_through_a_symlink() {
     fs::create_dir(tmp.path().join("real")).unwrap();
     symlink("real", tmp.path().join("link")).unwrap();
     assert!(
-        platform::read_dir(&tmp.path().join("link"), |_, _| ControlFlow::Continue(())).is_err()
+        platform::read_dir(
+            &tmp.path().join("link"),
+            &mut DirBuffer::default(),
+            |_, _| ControlFlow::Continue(())
+        )
+        .is_err()
     );
 }
 

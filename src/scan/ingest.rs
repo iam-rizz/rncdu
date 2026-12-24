@@ -14,7 +14,7 @@ impl Ingest {
         }
     }
 
-    pub fn apply(&mut self, tree: &mut Tree, listing: Listing) -> Result<(), TreeError> {
+    pub fn apply(&mut self, tree: &mut Tree, listing: &Listing) -> Result<(), TreeError> {
         let Some(&dir) = self.open.get(&listing.dir) else {
             debug_assert!(false, "listing for an unknown directory");
             return Ok(());

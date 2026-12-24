@@ -9,7 +9,7 @@ mod queue;
 pub use ingest::Ingest;
 
 use crate::exclude::Exclude;
-use crate::platform;
+use crate::platform::{self, DirBuffer};
 use crate::tree::{Flags, Kind, Meta, Tree, TreeError};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use queue::Queue;
@@ -23,8 +23,9 @@ use std::thread;
 
 /// Entries per message. Keeps huge directories from arriving as one lump.
 const CHUNK: usize = 1024;
-/// Messages waiting for the receiver before workers pause.
-const BACKLOG: usize = 256;
+/// Messages waiting for the receiver before workers pause. Reused messages keep
+/// their memory, up to 100 KiB each, so this also limits how much that adds up to.
+const BACKLOG: usize = 64;
 
 /// Identifies a directory whose contents are still to come.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -71,11 +72,15 @@ pub struct Listing {
 }
 
 impl Listing {
-    fn new(dir: Ticket) -> Self {
+    /// An empty listing for `dir` that takes over the memory of `used`.
+    fn reuse(used: Option<Listing>, dir: Ticket) -> Self {
+        let (mut names, mut entries) = used.map_or_else(Default::default, |l| (l.names, l.entries));
+        names.clear();
+        entries.clear();
         Listing {
             dir,
-            names: Vec::new(),
-            entries: Vec::new(),
+            names,
+            entries,
             error: None,
             last: false,
         }
@@ -102,6 +107,8 @@ struct Shared {
     root_dev: u64,
     next_ticket: AtomicU64,
     queue: Queue<Job>,
+    /// Listings the receiver is done with.
+    used: Receiver<Listing>,
 }
 
 /// A running scan. Dropping it stops the workers once they finish the
@@ -111,6 +118,15 @@ pub struct Scan {
     pub root: Meta,
     /// Disconnects when the scan is complete.
     pub listings: Receiver<Listing>,
+    used: Sender<Listing>,
+}
+
+impl Scan {
+    /// Hands an applied listing back, so that its memory can be used again.
+    pub fn recycle(&self, listing: Listing) {
+        // When enough are waiting already, this one is simply freed.
+        let _ = self.used.try_send(listing);
+    }
 }
 
 /// Starts scanning `path`. Fails if it is not a readable directory.
@@ -121,13 +137,17 @@ pub fn start(path: &Path, options: ScanOptions) -> io::Result<Scan> {
         return Err(io::Error::from(io::ErrorKind::NotADirectory));
     }
     // Report an unreadable root right away instead of showing an empty tree.
-    platform::read_dir(&root_path, |_, _| ControlFlow::Break(()))?;
+    platform::read_dir(&root_path, &mut DirBuffer::default(), |_, _| {
+        ControlFlow::Break(())
+    })?;
 
     let (tx, listings) = bounded(BACKLOG);
+    let (used_tx, used) = bounded(BACKLOG);
     let threads = options.threads.get();
     let shared = Arc::new(Shared {
         options,
         root_dev: root.dev,
+        used,
         next_ticket: AtomicU64::new(1),
         queue: Queue::new(Job {
             path: root_path.clone(),
@@ -146,6 +166,7 @@ pub fn start(path: &Path, options: ScanOptions) -> io::Result<Scan> {
         root_path,
         root,
         listings,
+        used: used_tx,
     })
 }
 
@@ -159,7 +180,8 @@ pub fn scan_to_tree(
     let mut tree = Tree::new(&platform::path_to_bytes(&scan.root_path), &scan.root)?;
     let mut ingest = Ingest::new(&tree);
     for listing in &scan.listings {
-        ingest.apply(&mut tree, listing)?;
+        ingest.apply(&mut tree, &listing)?;
+        scan.recycle(listing);
         progress(&tree);
     }
     Ok(tree)
@@ -196,19 +218,29 @@ impl From<TreeError> for ScanError {
 
 impl Shared {
     fn work(&self, tx: &Sender<Listing>) {
+        let mut buffer = DirBuffer::default();
+        let mut jobs = Vec::new();
         while let Some(job) = self.queue.next() {
-            if self.list(&job, tx).is_break() {
+            if self.list(&job, &mut buffer, &mut jobs, tx).is_break() {
                 self.queue.close();
             }
         }
     }
 
-    fn list(&self, job: &Job, tx: &Sender<Listing>) -> ControlFlow<()> {
-        let mut listing = Listing::new(job.ticket);
-        let mut jobs = Vec::new();
+    /// Lists one directory. `buffer` and `jobs` are only passed in to be reused;
+    /// `jobs` is empty before and, unless the scan was stopped, after.
+    fn list(
+        &self,
+        job: &Job,
+        buffer: &mut DirBuffer,
+        jobs: &mut Vec<Job>,
+        tx: &Sender<Listing>,
+    ) -> ControlFlow<()> {
+        let blank = || Listing::reuse(self.used.try_recv().ok(), job.ticket);
+        let mut listing = blank();
         let mut closed = false;
 
-        let result = platform::read_dir(&job.path, |name, meta| {
+        let result = platform::read_dir(&job.path, buffer, |name, meta| {
             let meta = self.classify(job, name, meta);
             let descend = meta.kind == Kind::Dir && !meta.flags.is_uncounted();
             let ticket = descend.then(|| Ticket(self.next_ticket.fetch_add(1, Ordering::Relaxed)));
@@ -223,8 +255,8 @@ impl Shared {
             listing.push(name, meta, ticket);
 
             if listing.entries.len() == CHUNK {
-                let full = std::mem::replace(&mut listing, Listing::new(job.ticket));
-                closed = self.deliver(full, &mut jobs, tx).is_break();
+                let full = std::mem::replace(&mut listing, blank());
+                closed = self.deliver(full, jobs, tx).is_break();
             }
             if closed {
                 ControlFlow::Break(())
@@ -237,7 +269,7 @@ impl Shared {
         }
         listing.error = result.err();
         listing.last = true;
-        self.deliver(listing, &mut jobs, tx)
+        self.deliver(listing, jobs, tx)
     }
 
     /// Sends the listing before queueing its subdirectories, so that a directory

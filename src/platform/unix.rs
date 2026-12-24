@@ -1,8 +1,9 @@
 use crate::tree::{Kind, Meta};
-use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat};
+use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, RawDir, Stat};
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::io;
+use std::mem::MaybeUninit;
 use std::ops::ControlFlow;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
@@ -11,6 +12,18 @@ use std::path::Path;
 /// Longest path handed to the kernel in one call. PATH_MAX is 4096 on Linux but
 /// only 1024 on macOS, both including the trailing NUL.
 const MAX_PATH_CHUNK: usize = 1000;
+
+const DIR_BUFFER: usize = 32 * 1024;
+
+/// Memory for reading directories. Each worker keeps one: allocating it for every
+/// directory makes the workers queue for the allocator, most of all with musl.
+pub struct DirBuffer(Box<[MaybeUninit<u8>]>);
+
+impl Default for DirBuffer {
+    fn default() -> Self {
+        DirBuffer(Box::new_uninit_slice(DIR_BUFFER))
+    }
+}
 
 pub fn name_to_os(name: &[u8]) -> Cow<'_, OsStr> {
     Cow::Borrowed(OsStr::from_bytes(name))
@@ -32,16 +45,18 @@ pub fn stat(path: &Path) -> io::Result<Meta> {
 /// passed to `visit` concerns that one entry.
 pub fn read_dir(
     path: &Path,
+    buffer: &mut DirBuffer,
     mut visit: impl FnMut(&[u8], io::Result<Meta>) -> ControlFlow<()>,
 ) -> io::Result<()> {
-    let mut dir = Dir::new(open_dir(path)?)?;
-    while let Some(entry) = dir.read() {
+    let fd = open_dir(path)?;
+    let mut dir = RawDir::new(&fd, &mut buffer.0);
+    while let Some(entry) = dir.next() {
         let entry = entry?;
         let name = entry.file_name();
         if matches!(name.to_bytes(), b"." | b"..") {
             continue;
         }
-        let meta = match rustix::fs::statat(dir.fd()?, name, AtFlags::SYMLINK_NOFOLLOW) {
+        let meta = match rustix::fs::statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => Ok(to_meta(&stat)),
             // Deleted between listing and stat: it is simply gone.
             Err(rustix::io::Errno::NOENT) => continue,
