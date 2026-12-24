@@ -28,9 +28,28 @@ Items:         507,640
   other one.
 - **Handles awkward files.** Names that are not valid UTF-8, sparse files, symlink loops
   and paths beyond `PATH_MAX` are all covered by tests.
-- **One static binary.** The musl build has no runtime dependencies.
+- **One static binary.** The release builds have no runtime dependencies.
 
 ## Installation
+
+Download the file for your system from the
+[latest release](https://github.com/iam-rizz/rncdu/releases/latest). Every release has
+packages and static binaries for x86-64 and ARM64.
+
+| System | File | Install with |
+|---|---|---|
+| Debian, Ubuntu | `rncdu_0.1.0-1_amd64.deb` | `sudo apt install ./rncdu_*.deb` |
+| Fedora, RHEL | `rncdu-0.1.0-1.x86_64.rpm` | `sudo dnf install ./rncdu-*.rpm` |
+| Arch Linux | `rncdu-0.1.0-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./rncdu-*.pkg.tar.zst` |
+| Any Linux | `rncdu-0.1.0-x86_64-unknown-linux-musl.tar.gz` | Unpack it and copy `rncdu` to a directory in your `PATH` |
+
+`SHA256SUMS` in the same place lets you verify the download:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+### From source
 
 You need [Rust](https://rustup.rs) 1.88 or newer.
 
@@ -119,10 +138,11 @@ Core i5-11500 with btrfs. rncdu is the static musl build. Reproduce it with
 ## Roadmap
 
 - [x] Parallel scan, totals, export and import on Linux
+- [x] Packages for apt, dnf and pacman
 - [ ] Interactive interface: browse while scanning, detail panel, sorting, filtering,
       themes and mouse support
 - [ ] Deleting files and rescanning directories
-- [ ] macOS and Windows support, prebuilt binaries
+- [ ] macOS and Windows support
 
 See the [changelog](CHANGELOG.md) for what has changed so far.
 

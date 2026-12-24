@@ -7,7 +7,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
-The first milestone: a scanner that agrees with `du` and `ncdu` on Linux. There is
+## [0.1.0] - 2026-12-24
+
+The first release: a scanner that agrees with `du` and `ncdu` on Linux. There is
 no interactive interface yet.
 
 ### Added
@@ -24,6 +26,8 @@ no interactive interface yet.
   `--include-kernfs` to include them.
 - File names that are not valid UTF-8, paths longer than `PATH_MAX` and very deep
   directory trees are handled.
+- Packages for apt, dnf and pacman, and static binaries, for x86-64 and ARM64.
 - Benchmark script that compares speed and memory use with ncdu.
 
-[Unreleased]: https://github.com/iam-rizz/rncdu/commits/main
+[Unreleased]: https://github.com/iam-rizz/rncdu/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/iam-rizz/rncdu/releases/tag/v0.1.0
