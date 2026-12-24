@@ -8,9 +8,10 @@ pub struct Ingest {
 }
 
 impl Ingest {
-    pub fn new(tree: &Tree) -> Self {
+    /// `dir` is the directory that is scanned. It must be empty.
+    pub fn new(dir: NodeId) -> Self {
         Ingest {
-            open: HashMap::from([(Ticket::ROOT, tree.root())]),
+            open: HashMap::from([(Ticket::ROOT, dir)]),
         }
     }
 

@@ -59,7 +59,7 @@ pub fn run(tree: Tree, scan: Option<Scan>, ui: Ui, mouse: bool) -> io::Result<()
     let events = read_events()?;
     let mut app = App {
         scan: scan.map(|scan| Running {
-            ingest: Ingest::new(&tree),
+            ingest: Ingest::new(tree.root()),
             scan,
             dir: tree.root(),
             frame: 0,

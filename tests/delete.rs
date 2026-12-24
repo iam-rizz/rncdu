@@ -188,7 +188,7 @@ fn directories_nobody_may_read() {
     fs::write(tmp.path().join("tree/a/full/file"), "x").unwrap();
     for name in ["empty", "full"] {
         let path = tmp.path().join("tree/a").join(name);
-        fs::set_permissions(path, Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(path, Permissions::from_mode(0o0)).unwrap();
     }
     let outcome = run(&target(&tmp, "a"));
     assert_eq!(failures(&outcome), ["a/full: Permission denied"]);

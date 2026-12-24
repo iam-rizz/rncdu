@@ -1,7 +1,8 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 use rncdu::exclude::Exclude;
-use rncdu::scan::{ScanOptions, scan_to_tree};
+use rncdu::platform::name_to_os;
+use rncdu::scan::{self, Ingest, ScanOptions, Settings, scan_to_tree};
 use rncdu::tree::{Flags, Item, NodeId, Tree};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -18,6 +19,28 @@ pub fn exclude(patterns: &[&str]) -> ScanOptions {
     ScanOptions {
         exclude: Exclude::new(patterns).unwrap(),
         ..ScanOptions::default()
+    }
+}
+
+/// Like `scan_with`, and also returns what `rescan` needs.
+pub fn scan_with_settings(path: &Path, options: ScanOptions) -> (Tree, Settings) {
+    let scan = scan::start(path, options).unwrap();
+    let name = scan.root_path.as_os_str().as_encoded_bytes();
+    let mut tree = Tree::new(name, &scan.root).unwrap();
+    let mut ingest = Ingest::new(tree.root());
+    for listing in &scan.listings {
+        ingest.apply(&mut tree, &listing).unwrap();
+    }
+    (tree, scan.settings().clone())
+}
+
+pub fn rescan(tree: &mut Tree, dir: NodeId, settings: &Settings) {
+    let path = tree.path(dir);
+    let scan = scan::rescan(Path::new(&name_to_os(&path)), settings).unwrap();
+    tree.clear(dir, &scan.root);
+    let mut ingest = Ingest::new(dir);
+    for listing in &scan.listings {
+        ingest.apply(tree, &listing).unwrap();
     }
 }
 

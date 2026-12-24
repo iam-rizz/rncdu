@@ -103,12 +103,19 @@ struct Job {
 }
 
 struct Shared {
-    options: ScanOptions,
-    root_dev: u64,
+    settings: Settings,
     next_ticket: AtomicU64,
     queue: Queue<Job>,
     /// Listings the receiver is done with.
     used: Receiver<Listing>,
+}
+
+/// Everything a later scan of one of the directories needs to give the same results.
+#[derive(Clone)]
+pub struct Settings {
+    options: Arc<ScanOptions>,
+    /// The filesystem that `one_file_system` stays on.
+    root_dev: u64,
 }
 
 /// A running scan. Dropping it stops the workers once they finish the
@@ -119,9 +126,14 @@ pub struct Scan {
     /// Disconnects when the scan is complete.
     pub listings: Receiver<Listing>,
     used: Sender<Listing>,
+    settings: Settings,
 }
 
 impl Scan {
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
     /// Hands an applied listing back, so that its memory can be used again.
     pub fn recycle(&self, listing: Listing) {
         // When enough are waiting already, this one is simply freed.
@@ -133,6 +145,19 @@ impl Scan {
 pub fn start(path: &Path, options: ScanOptions) -> io::Result<Scan> {
     let root_path = path.canonicalize()?;
     let root = platform::stat(&root_path)?;
+    let settings = Settings {
+        options: Arc::new(options),
+        root_dev: root.dev,
+    };
+    launch(root_path, root, settings)
+}
+
+/// Scans a directory from an earlier scan again. The path must be the one from that scan.
+pub fn rescan(path: &Path, settings: &Settings) -> io::Result<Scan> {
+    launch(path.to_owned(), platform::stat(path)?, settings.clone())
+}
+
+fn launch(root_path: PathBuf, root: Meta, settings: Settings) -> io::Result<Scan> {
     if root.kind != Kind::Dir {
         return Err(io::Error::from(io::ErrorKind::NotADirectory));
     }
@@ -143,10 +168,9 @@ pub fn start(path: &Path, options: ScanOptions) -> io::Result<Scan> {
 
     let (tx, listings) = bounded(BACKLOG);
     let (used_tx, used) = bounded(BACKLOG);
-    let threads = options.threads.get();
+    let threads = settings.options.threads.get();
     let shared = Arc::new(Shared {
-        options,
-        root_dev: root.dev,
+        settings: settings.clone(),
         used,
         next_ticket: AtomicU64::new(1),
         queue: Queue::new(Job {
@@ -167,6 +191,7 @@ pub fn start(path: &Path, options: ScanOptions) -> io::Result<Scan> {
         root,
         listings,
         used: used_tx,
+        settings,
     })
 }
 
@@ -178,7 +203,7 @@ pub fn scan_to_tree(
 ) -> Result<Tree, ScanError> {
     let scan = start(path, options)?;
     let mut tree = Tree::new(&platform::path_to_bytes(&scan.root_path), &scan.root)?;
-    let mut ingest = Ingest::new(&tree);
+    let mut ingest = Ingest::new(tree.root());
     for listing in &scan.listings {
         ingest.apply(&mut tree, &listing)?;
         scan.recycle(listing);
@@ -293,7 +318,7 @@ impl Shared {
             meta.flags.insert(Flags::READ_ERROR);
             meta
         });
-        let options = &self.options;
+        let Settings { options, root_dev } = &self.settings;
         let is_dir = meta.kind == Kind::Dir;
         let name = platform::name_to_os(name);
         let known = !meta.flags.contains(Flags::READ_ERROR);
@@ -303,7 +328,7 @@ impl Shared {
             .is_match(&job.path, Path::new(&name), is_dir)
         {
             meta.flags = Flags::EXCLUDED;
-        } else if options.one_file_system && known && meta.dev != self.root_dev {
+        } else if options.one_file_system && known && meta.dev != *root_dev {
             meta.flags = Flags::OTHER_FS;
         } else if is_dir
             && !options.include_kernfs
