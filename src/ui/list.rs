@@ -152,25 +152,24 @@ impl List {
             self.total += 1;
             self.largest = self.largest.max(self.size.of(&item));
             if filter.is_empty() || matches(item.name, &filter) {
-                rows.push((self.key(tree, id, &item), id));
+                rows.push((self.key(tree, id, &item), item.name, id));
             }
         }
 
-        let by_name = |a: NodeId, b: NodeId| compare_names(tree.item(a).name, tree.item(b).name);
-        rows.sort_unstable_by(|&(key_a, a), &(key_b, b)| {
+        rows.sort_unstable_by(|(key_a, a, _), (key_b, b, _)| {
             let order = match self.sort {
-                SortKey::Name => by_name(a, b),
-                _ => key_b.cmp(&key_a),
+                SortKey::Name => compare_names(a, b),
+                _ => key_b.cmp(key_a),
             };
             let order = if self.reversed {
                 order.reverse()
             } else {
                 order
             };
-            order.then_with(|| by_name(a, b))
+            order.then_with(|| compare_names(a, b))
         });
         self.rows.clear();
-        self.rows.extend(rows.into_iter().map(|(_, id)| id));
+        self.rows.extend(rows.into_iter().map(|(_, _, id)| id));
 
         let before = self.cursor;
         self.cursor = self
@@ -252,10 +251,16 @@ fn matches(name: &[u8], filter: &str) -> bool {
         .contains(filter)
 }
 
+/// Without regard to the case of ASCII letters.
 fn compare_names(a: &[u8], b: &[u8]) -> Ordering {
-    let folded = a
+    // Names in large directories often start alike. Skipping that part in blocks is a
+    // lot faster than folding the case of every byte.
+    const BLOCK: usize = 8;
+    let (blocks_a, blocks_b) = (a.chunks_exact(BLOCK), b.chunks_exact(BLOCK));
+    let alike = blocks_a.zip(blocks_b).take_while(|(a, b)| a == b).count() * BLOCK;
+    let folded = a[alike..]
         .iter()
         .map(u8::to_ascii_lowercase)
-        .cmp(b.iter().map(u8::to_ascii_lowercase));
+        .cmp(b[alike..].iter().map(u8::to_ascii_lowercase));
     folded.then_with(|| a.cmp(b))
 }

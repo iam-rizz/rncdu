@@ -68,6 +68,21 @@ fn sorts_names_without_regard_to_case() {
 }
 
 #[test]
+fn long_names_that_start_alike_are_in_order() {
+    let names_in_order = [
+        "some-long-prefix",
+        "some-long-prefix-A",
+        "some-long-prefix-a",
+        "Some-long-prefix-b",
+        "some-long-prefix-C1",
+        "some-long-prefix-c2",
+    ];
+    let items: Vec<_> = names_in_order.iter().rev().map(|n| (*n, file(1))).collect();
+    let tree = tree(&items);
+    assert_eq!(names(&list(&tree), &tree), names_in_order);
+}
+
+#[test]
 fn sorts_by_item_count_and_time() {
     let at = |mtime| Meta { mtime, ..file(1) };
     let mut tree = tree(&[
