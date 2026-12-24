@@ -1,0 +1,29 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+The first milestone: a scanner that agrees with `du` and `ncdu` on Linux. There is
+no interactive interface yet.
+
+### Added
+
+- Parallel directory scan, with one worker per CPU by default (`-t` to change).
+- Summary of disk usage, apparent size and item count.
+- Hardlinks are counted once per directory, like in ncdu.
+- Export to ncdu's JSON format with `-o`, and import with `-f`. Both accept `-` for
+  pipes. An existing export is only replaced once the new one is complete.
+- `-x` to stay on one filesystem.
+- `--exclude` for names, absolute paths and path endings. A trailing slash limits a
+  pattern to directories.
+- `/proc`, `/sys` and other kernel filesystems are left out by default. Pass
+  `--include-kernfs` to include them.
+- File names that are not valid UTF-8, paths longer than `PATH_MAX` and very deep
+  directory trees are handled.
+- Benchmark script that compares speed and memory use with ncdu.
+
+[Unreleased]: https://github.com/iam-rizz/rncdu/commits/main
