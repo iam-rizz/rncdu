@@ -7,7 +7,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-12-24
+## [0.1.0] - 2026-12-25
 
 The first release: a scanner that agrees with `du` and `ncdu` on Linux. There is
 no interactive interface yet.
