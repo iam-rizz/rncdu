@@ -32,24 +32,47 @@ Items:         507,640
 
 ## Installation
 
-Download the file for your system from the
-[latest release](https://github.com/iam-rizz/rncdu/releases/latest). Every release has
-packages and static binaries for x86-64 and ARM64.
+The package repositories have signed packages for x86-64 and ARM64. Updates arrive with
+the other updates of your system.
 
-| System | File | Install with |
-|---|---|---|
-| Debian, Ubuntu | `rncdu_0.1.0-1_amd64.deb` | `sudo apt install ./rncdu_*.deb` |
-| Fedora, RHEL | `rncdu-0.1.0-1.x86_64.rpm` | `sudo dnf install ./rncdu-*.rpm` |
-| Arch Linux | `rncdu-0.1.0-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./rncdu-*.pkg.tar.zst` |
-| Any Linux | `rncdu-0.1.0-x86_64-unknown-linux-musl.tar.gz` | Unpack it and copy `rncdu` to a directory in your `PATH` |
+### Debian and Ubuntu
 
-`SHA256SUMS` in the same place lets you verify the download:
+```sh
+sudo curl -fsSLo /etc/apt/keyrings/rncdu.asc https://iam-rizz.github.io/rncdu/rncdu.asc
+echo "deb [signed-by=/etc/apt/keyrings/rncdu.asc] https://iam-rizz.github.io/rncdu/deb stable main" |
+    sudo tee /etc/apt/sources.list.d/rncdu.list
+sudo apt update
+sudo apt install rncdu
+```
+
+### Fedora and RHEL
+
+```sh
+sudo curl -fsSLo /etc/yum.repos.d/rncdu.repo https://iam-rizz.github.io/rncdu/rpm/rncdu.repo
+sudo dnf install rncdu
+```
+
+### Arch Linux
+
+```sh
+curl -fsSL https://iam-rizz.github.io/rncdu/rncdu.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key 2DBD1B323E6472281FB61553BFB96C3ED2B2B63A
+printf '\n[rncdu]\nServer = https://iam-rizz.github.io/rncdu/arch/$arch\n' | sudo tee -a /etc/pacman.conf
+sudo pacman -Syu rncdu
+```
+
+### Any Linux
+
+Download the static binary for your processor from the
+[latest release](https://github.com/iam-rizz/rncdu/releases/latest), unpack it and copy
+`rncdu` to a directory in your `PATH`. `SHA256SUMS` lets you verify the download:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
 ```
 
-The packages are not signed yet, so `dnf` warns that it skipped the OpenPGP check.
+The release also has the packages themselves. Those files are not signed; only the ones in
+the repositories are.
 
 ### From source
 
@@ -140,7 +163,7 @@ Core i5-11500 with btrfs. rncdu is the static musl build. Reproduce it with
 ## Roadmap
 
 - [x] Parallel scan, totals, export and import on Linux
-- [x] Packages for apt, dnf and pacman
+- [x] Signed package repositories for apt, dnf and pacman
 - [ ] Interactive interface: browse while scanning, detail panel, sorting, filtering,
       themes and mouse support
 - [ ] Deleting files and rescanning directories

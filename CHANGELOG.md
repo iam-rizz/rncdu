@@ -7,6 +7,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Signed package repositories for apt, dnf and pacman at
+  <https://iam-rizz.github.io/rncdu>.
+
 ## [0.1.0] - 2026-12-25
 
 The first release: a scanner that agrees with `du` and `ncdu` on Linux. There is
