@@ -1,0 +1,138 @@
+use crate::tree::{Kind, Meta};
+use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat};
+use std::borrow::Cow;
+use std::ffi::OsStr;
+use std::io;
+use std::ops::ControlFlow;
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+/// Longest path handed to the kernel in one call. PATH_MAX is 4096 on Linux but
+/// only 1024 on macOS, both including the trailing NUL.
+const MAX_PATH_CHUNK: usize = 1000;
+
+pub fn name_to_os(name: &[u8]) -> Cow<'_, OsStr> {
+    Cow::Borrowed(OsStr::from_bytes(name))
+}
+
+pub fn path_to_bytes(path: &Path) -> Cow<'_, [u8]> {
+    Cow::Borrowed(path.as_os_str().as_bytes())
+}
+
+/// Metadata of `path` itself. Symlinks are not followed.
+pub fn stat(path: &Path) -> io::Result<Meta> {
+    let stat = rustix::fs::statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW)?;
+    Ok(to_meta(&stat))
+}
+
+/// Calls `visit` for every entry of `path` until it returns `Break`.
+///
+/// The outer error means the directory could not be read (any further). The error
+/// passed to `visit` concerns that one entry.
+pub fn read_dir(
+    path: &Path,
+    mut visit: impl FnMut(&[u8], io::Result<Meta>) -> ControlFlow<()>,
+) -> io::Result<()> {
+    let mut dir = Dir::new(open_dir(path)?)?;
+    while let Some(entry) = dir.read() {
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let meta = match rustix::fs::statat(dir.fd()?, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Ok(to_meta(&stat)),
+            // Deleted between listing and stat: it is simply gone.
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(err) => Err(err.into()),
+        };
+        if visit(name.to_bytes(), meta).is_break() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `path` is the root of a Linux pseudo filesystem such as /proc.
+#[cfg(target_os = "linux")]
+pub fn is_kernfs(path: &Path) -> bool {
+    const MAGIC: [u64; 12] = [
+        0x4249_4e4d, // binfmt_misc
+        0xcafe_4a11, // bpf
+        0x0027_e0eb, // cgroup
+        0x6367_7270, // cgroup2
+        0x6462_6720, // debugfs
+        0x0000_1cd1, // devpts
+        0x0000_9fa0, // proc
+        0x6165_676c, // pstore
+        0x7363_6673, // securityfs
+        0xf97c_ff8c, // selinuxfs
+        0x6265_6572, // sysfs
+        0x7472_6163, // tracefs
+    ];
+    // f_type is signed on some targets, so compare the low 32 bits.
+    rustix::fs::statfs(path).is_ok_and(|fs| MAGIC.contains(&(fs.f_type as u64 & 0xffff_ffff)))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn is_kernfs(_path: &Path) -> bool {
+    false
+}
+
+/// Opens a directory without following a symlink in the last component. Paths
+/// beyond the system limit are opened in several steps.
+fn open_dir(path: &Path) -> io::Result<OwnedFd> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut rest = path.as_os_str().as_bytes();
+    let mut base: Option<OwnedFd> = None;
+    loop {
+        let (chunk, tail) = split_path(rest);
+        let flags = if tail.is_empty() {
+            flags | OFlags::NOFOLLOW
+        } else {
+            flags
+        };
+        let chunk = OsStr::from_bytes(chunk);
+        let fd = match &base {
+            Some(base) => rustix::fs::openat(base, chunk, flags, Mode::empty())?,
+            None => rustix::fs::openat(CWD, chunk, flags, Mode::empty())?,
+        };
+        if tail.is_empty() {
+            return Ok(fd);
+        }
+        rest = tail;
+        base = Some(fd);
+    }
+}
+
+/// Splits after the last `/` that keeps the head within the limit. The tail never
+/// starts with `/`, so it stays relative to the head.
+fn split_path(path: &[u8]) -> (&[u8], &[u8]) {
+    if path.len() <= MAX_PATH_CHUNK {
+        return (path, b"");
+    }
+    match path[..MAX_PATH_CHUNK].iter().rposition(|&b| b == b'/') {
+        Some(at) => (&path[..=at], &path[at + 1..]),
+        None => (path, b""),
+    }
+}
+
+fn to_meta(stat: &Stat) -> Meta {
+    let kind = match FileType::from_raw_mode(stat.st_mode) {
+        FileType::Directory => Kind::Dir,
+        FileType::RegularFile => Kind::File,
+        _ => Kind::Other,
+    };
+    // The integer types of these fields differ between targets.
+    #[allow(clippy::unnecessary_cast)]
+    Meta {
+        disk: (stat.st_blocks as u64).saturating_mul(512),
+        apparent: stat.st_size as u64,
+        mtime: Some(stat.st_mtime as i64),
+        ino: stat.st_ino as u64,
+        dev: stat.st_dev as u64,
+        nlink: u32::try_from(stat.st_nlink).unwrap_or(u32::MAX),
+        ..Meta::new(kind)
+    }
+}
