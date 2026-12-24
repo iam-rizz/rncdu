@@ -1,0 +1,413 @@
+//! In-memory directory tree. Knows nothing about the filesystem.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+const NONE: u32 = u32::MAX;
+const UNKNOWN_MTIME: i64 = i64::MIN;
+
+/// Above this many links, a link set keeps an index of the directories it covers.
+/// Without it, adding the n-th link would cost O(n), which hurts on inodes with
+/// tens of thousands of links.
+const LINK_INDEX_THRESHOLD: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NodeId(u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Dir,
+    File,
+    /// Symlink, socket, pipe, device or junction.
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Flags(u8);
+
+impl Flags {
+    pub const READ_ERROR: Flags = Flags(1);
+    /// Something below this directory could not be read.
+    pub const SUB_ERROR: Flags = Flags(1 << 1);
+    /// Matched an exclude pattern.
+    pub const EXCLUDED: Flags = Flags(1 << 2);
+    pub const OTHER_FS: Flags = Flags(1 << 3);
+    pub const KERNFS: Flags = Flags(1 << 4);
+    pub const HARDLINK: Flags = Flags(1 << 5);
+
+    pub fn contains(self, other: Flags) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub fn insert(&mut self, other: Flags) {
+        self.0 |= other.0;
+    }
+
+    /// Visible in the list, but not part of any total.
+    pub fn is_uncounted(self) -> bool {
+        self.0 & (Self::EXCLUDED.0 | Self::OTHER_FS.0 | Self::KERNFS.0) != 0
+    }
+}
+
+/// Everything known about an item before it joins the tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Meta {
+    pub kind: Kind,
+    pub flags: Flags,
+    pub disk: u64,
+    pub apparent: u64,
+    /// Seconds since the Unix epoch, UTC.
+    pub mtime: Option<i64>,
+    /// 0 when the platform has no stable identity.
+    pub ino: u64,
+    /// Only stored for directories. Other items share the device of their parent.
+    pub dev: u64,
+    pub nlink: u32,
+}
+
+impl Meta {
+    pub fn new(kind: Kind) -> Self {
+        Meta {
+            kind,
+            flags: Flags::default(),
+            disk: 0,
+            apparent: 0,
+            mtime: None,
+            ino: 0,
+            dev: 0,
+            nlink: 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeError {
+    Full,
+    NameTooLong,
+}
+
+impl fmt::Display for TreeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            TreeError::Full => "too many items to keep in memory (limit is about 4 billion)",
+            TreeError::NameTooLong => "a file name is longer than 65535 bytes",
+        })
+    }
+}
+
+impl std::error::Error for TreeError {}
+
+struct Node {
+    disk: u64,
+    apparent: u64,
+    mtime: i64,
+    ino: u64,
+    parent: u32,
+    first_child: u32,
+    next_sibling: u32,
+    name_off: u32,
+    dir: u32,
+    name_len: u16,
+    kind: Kind,
+    flags: Flags,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirData {
+    /// Size of the directory entry itself, without its contents.
+    pub own_disk: u64,
+    pub own_apparent: u64,
+    /// Counted items below this directory, at any depth.
+    pub items: u64,
+    pub dev: u64,
+}
+
+/// Read-only view of one item. For directories the sizes include all contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Item<'a> {
+    pub name: &'a [u8],
+    pub kind: Kind,
+    pub flags: Flags,
+    pub disk: u64,
+    pub apparent: u64,
+    pub mtime: Option<i64>,
+    pub ino: u64,
+}
+
+struct LinkSet {
+    nlink: u32,
+    /// Sizes of the first link seen. Later links reuse them so that totals stay
+    /// consistent even if the file grows during the scan.
+    disk: u64,
+    apparent: u64,
+    nodes: Vec<u32>,
+    covered: Option<HashSet<u32>>,
+}
+
+pub struct Tree {
+    nodes: Vec<Node>,
+    dirs: Vec<DirData>,
+    names: Vec<u8>,
+    links: HashMap<(u64, u64), LinkSet>,
+    errors: HashMap<u32, i32>,
+    error_count: u64,
+}
+
+impl Tree {
+    /// `name` is the full path of the scanned directory.
+    pub fn new(name: &[u8], meta: &Meta) -> Result<Self, TreeError> {
+        let mut tree = Tree {
+            nodes: Vec::new(),
+            dirs: Vec::new(),
+            names: Vec::new(),
+            links: HashMap::new(),
+            errors: HashMap::new(),
+            error_count: 0,
+        };
+        let meta = Meta {
+            kind: Kind::Dir,
+            ..*meta
+        };
+        let root = tree.push_node(NONE, name, &meta)?;
+        if meta.flags.contains(Flags::READ_ERROR) {
+            tree.mark_error(root, None);
+        }
+        Ok(tree)
+    }
+
+    pub fn root(&self) -> NodeId {
+        NodeId(0)
+    }
+
+    /// Number of items in the tree, including the root and uncounted items.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Items that could not be read.
+    pub fn error_count(&self) -> u64 {
+        self.error_count
+    }
+
+    /// Adds an item to `parent`, which must be a directory, and updates the totals
+    /// of every directory above it.
+    pub fn add(&mut self, parent: NodeId, name: &[u8], meta: &Meta) -> Result<NodeId, TreeError> {
+        let mut meta = *meta;
+        if meta.flags.is_uncounted() {
+            meta.disk = 0;
+            meta.apparent = 0;
+            meta.nlink = 1;
+        }
+        let linked = meta.kind != Kind::Dir && meta.nlink > 1 && meta.ino != 0;
+        if linked {
+            meta.flags.insert(Flags::HARDLINK);
+        }
+
+        let id = self.push_node(parent.0, name, &meta)?;
+        self.nodes[id.0 as usize].next_sibling = self.nodes[parent.0 as usize].first_child;
+        self.nodes[parent.0 as usize].first_child = id.0;
+
+        if meta.flags.is_uncounted() {
+            return Ok(id);
+        }
+        self.count_item(parent.0);
+        if linked {
+            self.count_link(id.0, parent.0, &meta);
+        } else {
+            self.grow(parent.0, NONE, meta.disk, meta.apparent);
+        }
+        if meta.flags.contains(Flags::READ_ERROR) {
+            self.mark_error(id, None);
+        }
+        Ok(id)
+    }
+
+    /// Flags `id` as unreadable and every directory above it as incomplete.
+    /// `code` is the raw OS error, when there is one.
+    pub fn mark_error(&mut self, id: NodeId, code: Option<i32>) {
+        self.nodes[id.0 as usize].flags.insert(Flags::READ_ERROR);
+        self.error_count += 1;
+        if let Some(code) = code {
+            self.errors.insert(id.0, code);
+        }
+        let mut cur = self.nodes[id.0 as usize].parent;
+        while cur != NONE {
+            let node = &mut self.nodes[cur as usize];
+            if node.flags.contains(Flags::SUB_ERROR) {
+                break;
+            }
+            node.flags.insert(Flags::SUB_ERROR);
+            cur = node.parent;
+        }
+    }
+
+    pub fn item(&self, id: NodeId) -> Item<'_> {
+        let node = &self.nodes[id.0 as usize];
+        let start = node.name_off as usize;
+        Item {
+            name: &self.names[start..start + usize::from(node.name_len)],
+            kind: node.kind,
+            flags: node.flags,
+            disk: node.disk,
+            apparent: node.apparent,
+            mtime: (node.mtime != UNKNOWN_MTIME).then_some(node.mtime),
+            ino: node.ino,
+        }
+    }
+
+    pub fn dir(&self, id: NodeId) -> Option<&DirData> {
+        self.dirs.get(self.nodes[id.0 as usize].dir as usize)
+    }
+
+    pub fn error_code(&self, id: NodeId) -> Option<i32> {
+        self.errors.get(&id.0).copied()
+    }
+
+    /// Link count reported by the filesystem. 1 for anything that is not a hardlink.
+    pub fn nlink(&self, id: NodeId) -> u32 {
+        let node = &self.nodes[id.0 as usize];
+        if !node.flags.contains(Flags::HARDLINK) {
+            return 1;
+        }
+        let key = (self.dev_of(node.parent), node.ino);
+        self.links.get(&key).map_or(1, |set| set.nlink)
+    }
+
+    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
+        let parent = self.nodes[id.0 as usize].parent;
+        (parent != NONE).then_some(NodeId(parent))
+    }
+
+    pub fn first_child(&self, id: NodeId) -> Option<NodeId> {
+        let child = self.nodes[id.0 as usize].first_child;
+        (child != NONE).then_some(NodeId(child))
+    }
+
+    pub fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
+        let next = self.nodes[id.0 as usize].next_sibling;
+        (next != NONE).then_some(NodeId(next))
+    }
+
+    pub fn children(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        std::iter::successors(self.first_child(id), |&child| self.next_sibling(child))
+    }
+
+    fn push_node(&mut self, parent: u32, name: &[u8], meta: &Meta) -> Result<NodeId, TreeError> {
+        let name_len = u16::try_from(name.len()).map_err(|_| TreeError::NameTooLong)?;
+        let id = u32::try_from(self.nodes.len()).map_err(|_| TreeError::Full)?;
+        let name_off = u32::try_from(self.names.len()).map_err(|_| TreeError::Full)?;
+        if id == NONE {
+            return Err(TreeError::Full);
+        }
+        let dir = if meta.kind == Kind::Dir {
+            self.dirs.push(DirData {
+                own_disk: meta.disk,
+                own_apparent: meta.apparent,
+                items: 0,
+                dev: meta.dev,
+            });
+            // Never more directories than nodes, so this cannot truncate.
+            (self.dirs.len() - 1) as u32
+        } else {
+            NONE
+        };
+        self.names.extend_from_slice(name);
+        self.nodes.push(Node {
+            disk: meta.disk,
+            apparent: meta.apparent,
+            mtime: meta.mtime.unwrap_or(UNKNOWN_MTIME),
+            ino: meta.ino,
+            parent,
+            first_child: NONE,
+            next_sibling: NONE,
+            name_off,
+            dir,
+            name_len,
+            kind: meta.kind,
+            flags: meta.flags,
+        });
+        Ok(NodeId(id))
+    }
+
+    fn dev_of(&self, dir: u32) -> u64 {
+        self.dir(NodeId(dir)).map_or(0, |d| d.dev)
+    }
+
+    fn count_item(&mut self, mut cur: u32) {
+        while cur != NONE {
+            let node = &self.nodes[cur as usize];
+            let data = &mut self.dirs[node.dir as usize];
+            data.items = data.items.saturating_add(1);
+            cur = node.parent;
+        }
+    }
+
+    /// Adds sizes to the directories from `cur` upwards, stopping before `until`.
+    fn grow(&mut self, mut cur: u32, until: u32, disk: u64, apparent: u64) {
+        while cur != until {
+            let node = &mut self.nodes[cur as usize];
+            node.disk = node.disk.saturating_add(disk);
+            node.apparent = node.apparent.saturating_add(apparent);
+            cur = node.parent;
+        }
+    }
+
+    /// Counts an inode once per directory: only the directories that do not
+    /// contain another link to it grow.
+    fn count_link(&mut self, id: u32, parent: u32, meta: &Meta) {
+        let key = (self.dev_of(parent), meta.ino);
+        let mut set = self.links.remove(&key).unwrap_or_else(|| LinkSet {
+            nlink: meta.nlink,
+            disk: meta.disk,
+            apparent: meta.apparent,
+            nodes: Vec::new(),
+            covered: None,
+        });
+
+        let mut until = parent;
+        while until != NONE && !self.covers(&set, until) {
+            until = self.nodes[until as usize].parent;
+        }
+        self.grow(parent, until, set.disk, set.apparent);
+
+        set.nodes.push(id);
+        if let Some(covered) = &mut set.covered {
+            self.cover(covered, parent);
+        } else if set.nodes.len() > LINK_INDEX_THRESHOLD {
+            let mut covered = HashSet::new();
+            for &node in &set.nodes {
+                self.cover(&mut covered, self.nodes[node as usize].parent);
+            }
+            set.covered = Some(covered);
+        }
+        self.links.insert(key, set);
+    }
+
+    fn covers(&self, set: &LinkSet, dir: u32) -> bool {
+        match &set.covered {
+            Some(covered) => covered.contains(&dir),
+            None => set.nodes.iter().any(|&node| self.is_below(node, dir)),
+        }
+    }
+
+    fn cover(&self, covered: &mut HashSet<u32>, mut dir: u32) {
+        while dir != NONE && covered.insert(dir) {
+            dir = self.nodes[dir as usize].parent;
+        }
+    }
+
+    fn is_below(&self, node: u32, dir: u32) -> bool {
+        let mut cur = self.nodes[node as usize].parent;
+        while cur != NONE {
+            if cur == dir {
+                return true;
+            }
+            cur = self.nodes[cur as usize].parent;
+        }
+        false
+    }
+}

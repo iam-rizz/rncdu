@@ -1,0 +1,29 @@
+[package]
+name = "rncdu"
+version = "0.1.0"
+edition = "2024"
+description = "Interactive disk usage analyzer for the terminal"
+license = "MIT"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+crossbeam-channel = "0.5"
+globset = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
