@@ -66,6 +66,16 @@ fn wraps_between_words() {
 }
 
 #[test]
+fn wrapping_replaces_what_is_wider_than_a_line() {
+    // One character on screen: a wide letter with marks that take a column each.
+    let wide = "並\u{11d93}";
+    assert_eq!(width(wide), 3);
+    assert_eq!(wrap(wide, 3), [wide]);
+    assert_eq!(wrap(wide, 2), ["\u{fffd}"]);
+    assert_eq!(wrap(&format!("ab{wide}c"), 2), ["ab", "\u{fffd}c"]);
+}
+
+#[test]
 fn bars_use_eighths() {
     assert_eq!(bar(100, 100, 4, false), "████");
     assert_eq!(bar(50, 100, 4, false), "██  ");
@@ -100,7 +110,7 @@ proptest! {
     }
 
     #[test]
-    fn wrapped_lines_never_exceed_the_width(name in "\\PC{0,40}", max in 2usize..30) {
+    fn wrapped_lines_never_exceed_the_width(name in "\\PC{0,40}", max in 1usize..30) {
         for line in wrap(&clean(name.as_bytes(), false), max) {
             prop_assert!(width(&line) <= max, "{:?}", line);
         }

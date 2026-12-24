@@ -62,6 +62,12 @@ pub fn wrap(text: &str, max: usize) -> Vec<String> {
             used = 0;
         }
         for grapheme in word.graphemes(true) {
+            // Many marks on one letter can be wider than a whole line.
+            let grapheme = if grapheme.width() > max {
+                "\u{fffd}"
+            } else {
+                grapheme
+            };
             if used + grapheme.width() > max && grapheme != " " {
                 lines.push(String::new());
                 used = 0;
