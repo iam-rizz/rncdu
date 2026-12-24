@@ -140,26 +140,162 @@ fn recount(t: &Tree, id: NodeId, links: &mut BTreeMap<u64, u64>) -> u64 {
     sum
 }
 
+/// Compares the totals and flags of every directory with a recount.
+fn check(t: &Tree) -> Result<(), TestCaseError> {
+    let mut stack = vec![t.root()];
+    let mut live = 0;
+    let mut errors = 0;
+    while let Some(id) = stack.pop() {
+        live += 1;
+        let item = t.item(id);
+        errors += u64::from(item.flags.contains(Flags::READ_ERROR));
+        if item.kind != Kind::Dir {
+            continue;
+        }
+        let mut links = BTreeMap::new();
+        let plain = recount(t, id, &mut links);
+        prop_assert_eq!(item.disk, plain + links.values().sum::<u64>());
+
+        let mut items = 0;
+        let mut incomplete = false;
+        for child in t.children(id) {
+            prop_assert_eq!(t.parent(child), Some(id));
+            let flags = t.item(child).flags;
+            items += 1 + t.dir(child).map_or(0, |d| d.items);
+            incomplete |= flags.contains(Flags::READ_ERROR) || flags.contains(Flags::SUB_ERROR);
+            stack.push(child);
+        }
+        prop_assert_eq!(t.dir(id).unwrap().items, items);
+        prop_assert_eq!(item.flags.contains(Flags::SUB_ERROR), incomplete);
+    }
+    prop_assert_eq!(t.len(), live);
+    prop_assert_eq!(t.error_count(), errors);
+    Ok(())
+}
+
+/// Every directory that is still part of the tree.
+fn all_dirs(t: &Tree) -> Vec<NodeId> {
+    let mut dirs = vec![t.root()];
+    let mut at = 0;
+    while at < dirs.len() {
+        let children = t.children(dirs[at]);
+        let found: Vec<_> = children.filter(|&c| t.dir(c).is_some()).collect();
+        dirs.extend(found);
+        at += 1;
+    }
+    dirs
+}
+
 proptest! {
     /// Few inodes and many links, so the indexed and plain paths both run.
     #[test]
-    fn totals_match_a_full_recount(ops in prop::collection::vec((any::<prop::sample::Index>(), 0u8..4, 1u64..4), 1..150)) {
+    fn totals_match_a_full_recount(ops in prop::collection::vec((any::<prop::sample::Index>(), 0u8..20, 1u64..4), 1..200)) {
         let mut t = Tree::new(b"/", &dir(1)).unwrap();
-        let mut dirs = vec![t.root()];
         for (pick, op, n) in ops {
+            let dirs = all_dirs(&t);
             let parent = dirs[pick.index(dirs.len())];
             match op {
-                0 => dirs.push(t.add(parent, b"d", &dir(n)).unwrap()),
-                1 => { t.add(parent, b"f", &file(n * 10, n)).unwrap(); }
-                _ => { t.add(parent, b"l", &link(n, n * 1000)).unwrap(); }
+                0..4 => { t.add(parent, b"d", &dir(n)).unwrap(); }
+                4..6 => { t.add(parent, b"f", &file(n * 10, n)).unwrap(); }
+                6..15 => { t.add(parent, b"l", &link(n, n * 1000)).unwrap(); }
+                15 => {
+                    if !t.item(parent).flags.contains(Flags::READ_ERROR) {
+                        t.mark_error(parent, Some(13));
+                    }
+                }
+                16..18 => {
+                    let children: Vec<_> = t.children(parent).collect();
+                    if !children.is_empty() {
+                        t.remove(children[pick.index(children.len())]);
+                    }
+                }
+                18 => t.clear(parent, &dir(n * 7)),
+                _ => {
+                    let names = |t: &Tree| {
+                        let ids = all_dirs(t);
+                        ids.iter().map(|&d| (t.path(d), t.item(d).disk, t.error_code(d))).collect::<Vec<_>>()
+                    };
+                    let before = names(&t);
+                    let moved = t.compact();
+                    prop_assert_eq!(before, names(&t));
+                    prop_assert_eq!(t.path(moved.get(parent).unwrap()), t.path(all_dirs(&t)[pick.index(dirs.len())]));
+                }
             }
-        }
-        for &d in &dirs {
-            let mut links = BTreeMap::new();
-            let plain = recount(&t, d, &mut links);
-            prop_assert_eq!(t.item(d).disk, plain + links.values().sum::<u64>());
+            check(&t)?;
         }
     }
+}
+
+#[test]
+fn removing_the_last_link_in_a_directory_shrinks_only_that_directory() {
+    let mut t = Tree::new(b"/", &dir(0)).unwrap();
+    let a = t.add(t.root(), b"a", &dir(0)).unwrap();
+    let b = t.add(t.root(), b"b", &dir(0)).unwrap();
+    let one = t.add(a, b"one", &link(7, 100)).unwrap();
+    let two = t.add(b, b"two", &link(7, 100)).unwrap();
+
+    t.remove(one);
+    assert_eq!((t.item(a).disk, t.item(b).disk), (0, 100));
+    assert_eq!(t.item(t.root()).disk, 100);
+    assert_eq!(t.nlink(two), 2, "one link less than before");
+    t.remove(two);
+    assert_eq!(t.item(t.root()).disk, 0);
+}
+
+#[test]
+fn removing_an_uncounted_item_changes_no_total() {
+    let mut t = Tree::new(b"/", &dir(5)).unwrap();
+    let mut meta = dir(50);
+    meta.flags.insert(Flags::EXCLUDED);
+    let x = t.add(t.root(), b"x", &meta).unwrap();
+    t.remove(x);
+    assert_eq!(t.item(t.root()).disk, 5);
+    assert_eq!(t.dir(t.root()).unwrap().items, 0);
+    assert_eq!(t.children(t.root()).count(), 0);
+}
+
+#[test]
+fn clearing_replaces_what_is_known_about_the_directory() {
+    let mut t = Tree::new(b"/", &dir(1)).unwrap();
+    let a = t.add(t.root(), b"a", &dir(10)).unwrap();
+    t.add(a, b"f", &file(100, 100)).unwrap();
+    t.mark_error(a, Some(13));
+
+    let fresh = Meta {
+        ino: 9,
+        dev: 4,
+        mtime: Some(77),
+        ..dir(20)
+    };
+    t.clear(a, &fresh);
+    let item = t.item(a);
+    assert_eq!((item.disk, item.ino, item.mtime), (20, 9, Some(77)));
+    assert_eq!((item.name, item.flags), (&b"a"[..], Flags::default()));
+    assert_eq!(t.dir(a).unwrap().dev, 4);
+    assert_eq!(t.error_code(a), None);
+    assert_eq!(t.item(t.root()).disk, 21);
+    assert!(!t.item(t.root()).flags.contains(Flags::SUB_ERROR));
+}
+
+#[test]
+fn compacting_forgets_removed_items() {
+    let mut t = Tree::new(b"/", &dir(0)).unwrap();
+    let a = t.add(t.root(), b"a", &dir(0)).unwrap();
+    let gone = t.add(a, b"gone", &file(1, 1)).unwrap();
+    let kept = t.add(t.root(), b"kept", &file(2, 2)).unwrap();
+    assert!(!t.is_sparse());
+    t.remove(a);
+    assert!(!t.is_sparse(), "half of the items are still in use");
+    t.remove(kept);
+    let kept = t.add(t.root(), b"kept", &file(3, 3)).unwrap();
+    assert!(t.is_sparse());
+
+    let moved = t.compact();
+    assert!(!t.is_sparse());
+    assert_eq!(moved.get(gone), None);
+    let kept = moved.get(kept).unwrap();
+    assert_eq!((t.item(kept).name, t.item(kept).disk), (&b"kept"[..], 3));
+    assert_eq!(t.children(t.root()).collect::<Vec<_>>(), [kept]);
 }
 
 #[test]

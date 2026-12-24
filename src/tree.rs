@@ -1,6 +1,6 @@
 //! In-memory directory tree. Knows nothing about the filesystem.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 
 const NONE: u32 = u32::MAX;
@@ -34,6 +34,8 @@ impl Flags {
     pub const OTHER_FS: Flags = Flags(1 << 3);
     pub const KERNFS: Flags = Flags(1 << 4);
     pub const HARDLINK: Flags = Flags(1 << 5);
+    /// No longer part of the tree. Never visible from outside.
+    const REMOVED: Flags = Flags(1 << 6);
 
     pub fn contains(self, other: Flags) -> bool {
         self.0 & other.0 == other.0
@@ -41,6 +43,15 @@ impl Flags {
 
     pub fn insert(&mut self, other: Flags) {
         self.0 |= other.0;
+    }
+
+    fn remove(&mut self, other: Flags) {
+        self.0 &= !other.0;
+    }
+
+    /// Whether the size of an item with these flags may be too small.
+    fn is_incomplete(self) -> bool {
+        self.0 & (Self::READ_ERROR.0 | Self::SUB_ERROR.0) != 0
     }
 
     /// Visible in the list, but not part of any total.
@@ -140,8 +151,26 @@ struct LinkSet {
     /// consistent even if the file grows during the scan.
     disk: u64,
     apparent: u64,
-    nodes: Vec<u32>,
-    covered: Option<HashSet<u32>>,
+    links: Links,
+}
+
+enum Links {
+    /// The links themselves.
+    Few(Vec<u32>),
+    /// Every directory that contains a link, at any depth. Counts the links directly
+    /// inside it plus the subdirectories that are listed here as well.
+    Many(HashMap<u32, u32>),
+}
+
+/// Where the items of a tree went when it was compacted.
+pub struct Moved(Vec<u32>);
+
+impl Moved {
+    /// `None` if the item had been removed.
+    pub fn get(&self, id: NodeId) -> Option<NodeId> {
+        let new = self.0.get(id.0 as usize).copied()?;
+        (new != NONE).then_some(NodeId(new))
+    }
 }
 
 pub struct Tree {
@@ -151,6 +180,8 @@ pub struct Tree {
     links: HashMap<(u64, u64), LinkSet>,
     errors: HashMap<u32, i32>,
     error_count: u64,
+    /// Removed items that still take up memory.
+    removed: usize,
 }
 
 impl Tree {
@@ -163,6 +194,7 @@ impl Tree {
             links: HashMap::new(),
             errors: HashMap::new(),
             error_count: 0,
+            removed: 0,
         };
         let meta = Meta {
             kind: Kind::Dir,
@@ -181,11 +213,11 @@ impl Tree {
 
     /// Number of items in the tree, including the root and uncounted items.
     pub fn len(&self) -> usize {
-        self.nodes.len()
+        self.nodes.len() - self.removed
     }
 
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.len() == 0
     }
 
     /// Items that could not be read.
@@ -243,6 +275,113 @@ impl Tree {
             node.flags.insert(Flags::SUB_ERROR);
             cur = node.parent;
         }
+    }
+
+    /// Takes an item out of the tree, with everything inside. The root always stays.
+    pub fn remove(&mut self, id: NodeId) {
+        let node = &self.nodes[id.0 as usize];
+        let (parent, next) = (node.parent, node.next_sibling);
+        if parent == NONE {
+            return;
+        }
+        let first = self.nodes[parent as usize].first_child;
+        if first == id.0 {
+            self.nodes[parent as usize].first_child = next;
+        } else {
+            let mut before = first;
+            while self.nodes[before as usize].next_sibling != id.0 {
+                before = self.nodes[before as usize].next_sibling;
+            }
+            self.nodes[before as usize].next_sibling = next;
+        }
+        self.discard(id.0);
+        self.recheck_errors(parent);
+    }
+
+    /// Removes the contents of a directory and replaces what is known about the
+    /// directory itself, except for its name.
+    pub fn clear(&mut self, dir: NodeId, meta: &Meta) {
+        let mut child = self.nodes[dir.0 as usize].first_child;
+        self.nodes[dir.0 as usize].first_child = NONE;
+        while child != NONE {
+            let next = self.nodes[child as usize].next_sibling;
+            self.discard(child);
+            child = next;
+        }
+
+        let index = self.nodes[dir.0 as usize].dir as usize;
+        let old = self.dirs[index];
+        self.shrink(dir.0, NONE, old.own_disk, old.own_apparent);
+        self.grow(dir.0, NONE, meta.disk, meta.apparent);
+        self.dirs[index] = DirData {
+            own_disk: meta.disk,
+            own_apparent: meta.apparent,
+            items: old.items,
+            dev: meta.dev,
+        };
+
+        self.forget_error(dir.0);
+        let node = &mut self.nodes[dir.0 as usize];
+        node.flags = Flags::default();
+        node.mtime = meta.mtime.unwrap_or(UNKNOWN_MTIME);
+        node.ino = meta.ino;
+        self.recheck_errors(self.nodes[dir.0 as usize].parent);
+    }
+
+    /// Whether removed items use more memory than the ones that are left.
+    pub fn is_sparse(&self) -> bool {
+        self.removed > self.len()
+    }
+
+    /// Frees the memory of removed items. All other items get a new `NodeId`.
+    pub fn compact(&mut self) -> Moved {
+        // Items only ever move towards the start, so this works in place.
+        let mut moved = vec![NONE; self.nodes.len()];
+        let (mut nodes, mut dirs, mut names) = (0, 0, 0);
+        for (old, new) in moved.iter_mut().enumerate() {
+            if self.nodes[old].flags.contains(Flags::REMOVED) {
+                continue;
+            }
+            // Smaller than `old`, which is a valid index.
+            *new = nodes as u32;
+            self.nodes.swap(nodes, old);
+            let node = &mut self.nodes[nodes];
+            let start = node.name_off as usize;
+            let len = usize::from(node.name_len);
+            self.names.copy_within(start..start + len, names);
+            node.name_off = names as u32;
+            names += len;
+            if node.dir != NONE {
+                self.dirs[dirs] = self.dirs[node.dir as usize];
+                node.dir = dirs as u32;
+                dirs += 1;
+            }
+            nodes += 1;
+        }
+        self.nodes.truncate(nodes);
+        self.nodes.shrink_to_fit();
+        self.dirs.truncate(dirs);
+        self.dirs.shrink_to_fit();
+        self.names.truncate(names);
+        self.names.shrink_to_fit();
+        self.removed = 0;
+
+        let new = |old: u32| moved.get(old as usize).copied().unwrap_or(NONE);
+        for node in &mut self.nodes {
+            node.parent = new(node.parent);
+            node.first_child = new(node.first_child);
+            node.next_sibling = new(node.next_sibling);
+        }
+        for set in self.links.values_mut() {
+            match &mut set.links {
+                Links::Few(nodes) => nodes.iter_mut().for_each(|node| *node = new(*node)),
+                Links::Many(dirs) => {
+                    *dirs = dirs.iter().map(|(&dir, &n)| (new(dir), n)).collect();
+                }
+            }
+        }
+        self.errors = self.errors.iter().map(|(&id, &e)| (new(id), e)).collect();
+        Moved(moved)
     }
 
     pub fn item(&self, id: NodeId) -> Item<'_> {
@@ -374,6 +513,77 @@ impl Tree {
         }
     }
 
+    /// The opposite of `grow`.
+    fn shrink(&mut self, mut cur: u32, until: u32, disk: u64, apparent: u64) {
+        while cur != until {
+            let node = &mut self.nodes[cur as usize];
+            node.disk = node.disk.saturating_sub(disk);
+            node.apparent = node.apparent.saturating_sub(apparent);
+            cur = node.parent;
+        }
+    }
+
+    /// Takes an item that is no longer linked to its siblings out of all totals.
+    /// Leaves `SUB_ERROR` in the directories above as it is.
+    fn discard(&mut self, id: u32) {
+        // Links first: what a directory has left after that belongs to it alone.
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            let mut child = self.nodes[cur as usize].first_child;
+            while child != NONE {
+                stack.push(child);
+                child = self.nodes[child as usize].next_sibling;
+            }
+            if self.nodes[cur as usize].flags.contains(Flags::HARDLINK) {
+                self.uncount_link(cur);
+            }
+            self.forget_error(cur);
+            self.nodes[cur as usize].flags.insert(Flags::REMOVED);
+            self.removed += 1;
+        }
+
+        let node = &self.nodes[id as usize];
+        let (parent, flags) = (node.parent, node.flags);
+        let (disk, apparent) = (node.disk, node.apparent);
+        if flags.is_uncounted() {
+            return;
+        }
+        if !flags.contains(Flags::HARDLINK) {
+            self.shrink(parent, NONE, disk, apparent);
+        }
+        let items = 1 + self.dir(NodeId(id)).map_or(0, |dir| dir.items);
+        let mut cur = parent;
+        while cur != NONE {
+            let node = &self.nodes[cur as usize];
+            let data = &mut self.dirs[node.dir as usize];
+            data.items = data.items.saturating_sub(items);
+            cur = node.parent;
+        }
+    }
+
+    fn forget_error(&mut self, id: u32) {
+        let flags = &mut self.nodes[id as usize].flags;
+        if flags.contains(Flags::READ_ERROR) {
+            flags.remove(Flags::READ_ERROR);
+            self.error_count -= 1;
+            self.errors.remove(&id);
+        }
+    }
+
+    /// Clears `SUB_ERROR` from `dir` upwards where nothing inside is incomplete.
+    fn recheck_errors(&mut self, mut dir: u32) {
+        while dir != NONE && self.nodes[dir as usize].flags.contains(Flags::SUB_ERROR) {
+            let mut children = self.children(NodeId(dir));
+            if children.any(|child| self.item(child).flags.is_incomplete()) {
+                return;
+            }
+            drop(children);
+            let node = &mut self.nodes[dir as usize];
+            node.flags.remove(Flags::SUB_ERROR);
+            dir = node.parent;
+        }
+    }
+
     /// Counts an inode once per directory: only the directories that do not
     /// contain another link to it grow.
     fn count_link(&mut self, id: u32, parent: u32, meta: &Meta) {
@@ -382,40 +592,85 @@ impl Tree {
             nlink: meta.nlink,
             disk: meta.disk,
             apparent: meta.apparent,
-            nodes: Vec::new(),
-            covered: None,
+            links: Links::Few(Vec::new()),
         });
+        // The latest count is the right one, also after scanning a directory again.
+        set.nlink = meta.nlink;
 
-        let mut until = parent;
-        while until != NONE && !self.covers(&set, until) {
-            until = self.nodes[until as usize].parent;
-        }
-        self.grow(parent, until, set.disk, set.apparent);
-
-        set.nodes.push(id);
-        if let Some(covered) = &mut set.covered {
-            self.cover(covered, parent);
-        } else if set.nodes.len() > LINK_INDEX_THRESHOLD {
-            let mut covered = HashSet::new();
-            for &node in &set.nodes {
-                self.cover(&mut covered, self.nodes[node as usize].parent);
+        let until = match &mut set.links {
+            Links::Few(nodes) => {
+                let until = self.uncovered_until(nodes, parent);
+                nodes.push(id);
+                if nodes.len() > LINK_INDEX_THRESHOLD {
+                    let mut dirs = HashMap::new();
+                    for &node in nodes.iter() {
+                        self.cover(&mut dirs, self.nodes[node as usize].parent);
+                    }
+                    set.links = Links::Many(dirs);
+                }
+                until
             }
-            set.covered = Some(covered);
-        }
+            Links::Many(dirs) => self.cover(dirs, parent),
+        };
+        self.grow(parent, until, set.disk, set.apparent);
         self.links.insert(key, set);
     }
 
-    fn covers(&self, set: &LinkSet, dir: u32) -> bool {
-        match &set.covered {
-            Some(covered) => covered.contains(&dir),
-            None => set.nodes.iter().any(|&node| self.is_below(node, dir)),
+    /// Only the directories without another link to the same inode shrink.
+    fn uncount_link(&mut self, id: u32) {
+        let node = &self.nodes[id as usize];
+        let parent = node.parent;
+        let key = (self.dev_of(parent), node.ino);
+        let Some(mut set) = self.links.remove(&key) else {
+            return;
+        };
+        let (until, is_last) = match &mut set.links {
+            Links::Few(nodes) => {
+                nodes.retain(|&node| node != id);
+                (self.uncovered_until(nodes, parent), nodes.is_empty())
+            }
+            Links::Many(dirs) => (self.uncover(dirs, parent), dirs.is_empty()),
+        };
+        self.shrink(parent, until, set.disk, set.apparent);
+        if !is_last {
+            set.nlink = set.nlink.saturating_sub(1).max(1);
+            self.links.insert(key, set);
         }
     }
 
-    fn cover(&self, covered: &mut HashSet<u32>, mut dir: u32) {
-        while dir != NONE && covered.insert(dir) {
+    /// The first directory from `dir` upwards that contains one of `nodes`.
+    fn uncovered_until(&self, nodes: &[u32], mut dir: u32) -> u32 {
+        while dir != NONE && !nodes.iter().any(|&node| self.is_below(node, dir)) {
             dir = self.nodes[dir as usize].parent;
         }
+        dir
+    }
+
+    /// Counts a link in `dir`. Returns the first directory from there upwards that
+    /// contained one already.
+    fn cover(&self, dirs: &mut HashMap<u32, u32>, mut dir: u32) -> u32 {
+        while dir != NONE {
+            let count = dirs.entry(dir).or_insert(0);
+            *count += 1;
+            if *count > 1 {
+                break;
+            }
+            dir = self.nodes[dir as usize].parent;
+        }
+        dir
+    }
+
+    /// Undoes `cover`. Returns the first directory that still contains a link.
+    fn uncover(&self, dirs: &mut HashMap<u32, u32>, mut dir: u32) -> u32 {
+        while let Some(count) = dirs.get_mut(&dir) {
+            *count -= 1;
+            if *count > 0 {
+                break;
+            }
+            dirs.remove(&dir);
+            dir = self.nodes[dir as usize].parent;
+        }
+        dir
     }
 
     fn is_below(&self, node: u32, dir: u32) -> bool {
