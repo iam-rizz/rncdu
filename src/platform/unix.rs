@@ -223,6 +223,65 @@ pub fn is_kernfs(_path: &Path) -> bool {
     false
 }
 
+/// Whether the kernel says that the filesystem of `path`, with the device number `dev`, is
+/// on a disk that has to seek. Many virtual disks claim that as well.
+#[cfg(target_os = "linux")]
+pub fn is_hard_disk(path: &Path, dev: u64) -> bool {
+    let rotational = |dev: u64| {
+        let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
+        let device = format!("/sys/dev/block/{major}:{minor}");
+        // For a partition, the disk is one level up.
+        ["queue", "../queue"].iter().find_map(|queue| {
+            let file = std::fs::read_to_string(format!("{device}/{queue}/rotational"));
+            file.ok().map(|text| text.trim() == "1")
+        })
+    };
+    rotational(dev).unwrap_or_else(|| {
+        // btrfs has device numbers of its own, so the disk is only known by its name.
+        let mounts = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
+        let source = mount_source(&mounts, path);
+        let stat = source.and_then(|source| rustix::fs::stat(source).ok());
+        stat.and_then(|stat| rotational(stat.st_rdev)) == Some(true)
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn is_hard_disk(_path: &Path, _dev: u64) -> bool {
+    false
+}
+
+/// Finds out what is mounted at `path` or above it.
+#[cfg(target_os = "linux")]
+fn mount_source<'a>(mountinfo: &'a [u8], path: &Path) -> Option<&'a OsStr> {
+    let mounts = mountinfo.split(|&byte| byte == b'\n').filter_map(|line| {
+        let mut fields = line.split(|&byte| byte == b' ');
+        let target = unescape(fields.nth(4)?);
+        // The number of fields before the dash varies.
+        let source = fields.skip_while(|field| *field != b"-").nth(2)?;
+        path.starts_with(OsStr::from_bytes(&target))
+            .then_some((target.len(), source))
+    });
+    // The last one of several mounts in the same place hides the others.
+    let (_, source) = mounts.max_by_key(|(len, _)| *len)?;
+    Some(OsStr::from_bytes(source))
+}
+
+/// Paths in there have some characters replaced by a backslash and three octal digits.
+#[cfg(target_os = "linux")]
+fn unescape(field: &[u8]) -> Vec<u8> {
+    let mut plain = Vec::with_capacity(field.len());
+    let mut rest = field;
+    while let Some((&byte, tail)) = rest.split_first() {
+        let digits = tail.get(..3).filter(|_| byte == b'\\');
+        let code = digits
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        plain.push(code.unwrap_or(byte));
+        rest = if code.is_some() { &tail[3..] } else { tail };
+    }
+    plain
+}
+
 /// Opens a directory without following a symlink in the last component. Paths
 /// beyond the system limit are opened in several steps.
 fn open_dir(path: &Path) -> io::Result<OwnedFd> {
@@ -284,6 +343,28 @@ fn to_meta(stat: &Stat) -> Meta {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_disk_below_a_path() {
+        let mounts = b"43 1 0:37 /@ / rw,noatime shared:1 - btrfs /dev/one rw,ssd\n\
+            44 43 8:1 / /mnt/my\\040disk rw - ext4 /dev/two rw\n\
+            45 43 8:2 / /home rw shared:2 master:3 - ext4 /dev/hidden rw\n\
+            46 43 8:3 / /home rw shared:2 - xfs /dev/three rw\n\
+            broken line\n";
+        for (path, source) in [
+            ("/", "/dev/one"),
+            ("/usr/lib", "/dev/one"),
+            ("/homes", "/dev/one"),
+            ("/home", "/dev/three"),
+            ("/home/me", "/dev/three"),
+            ("/mnt/my disk/a", "/dev/two"),
+        ] {
+            let found = mount_source(mounts, Path::new(path));
+            assert_eq!(found, Some(OsStr::new(source)), "{path}");
+        }
+        assert_eq!(mount_source(b"", Path::new("/")), None);
+        assert_eq!(unescape(b"a\\134b\\9\\"), b"a\\b\\9\\");
+    }
 
     #[test]
     fn both_ways_to_find_mounts_agree() {

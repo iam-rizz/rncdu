@@ -3,6 +3,7 @@ use super::{Batch, Entry, Part, Settings, Ticket};
 use crate::platform::{self, DirBuffer};
 use crate::tree::{Flags, Kind, Meta};
 use crossbeam_channel::{Receiver, Sender};
+use std::cmp::Reverse;
 use std::io;
 use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
@@ -20,10 +21,12 @@ const CLOCK: usize = 32;
 /// Tickets that a worker reserves at once.
 const TICKETS: u64 = 256;
 
-/// Time between two looks at how busy the workers are.
-const BOOST_CHECK: Duration = Duration::from_millis(30);
-/// Never more workers than this, however slow the disk is.
-const MAX_WORKERS: usize = 64;
+/// Workers that read from a hard disk at the same time.
+const HARD_DISK_WORKERS: usize = 4;
+/// Time between two looks at how busy these are.
+const CPU_CHECK: Duration = Duration::from_millis(10);
+/// CPU time for what happens to be in the cache already.
+const CPU_BURST: Duration = Duration::from_millis(20);
 
 /// A directory that is still to be read, and may be read by any worker.
 pub(super) struct Job {
@@ -37,62 +40,49 @@ pub(super) struct Shared {
     /// An entry of the first directory that is left out.
     pub skip: Option<Vec<u8>>,
     pub next_ticket: AtomicU64,
-    /// Entries that were delivered.
-    pub found: AtomicU64,
     pub queue: Queue<Job>,
     /// Batches the receiver is done with.
     pub used: Receiver<Batch>,
 }
 
 impl Shared {
+    /// If this fails, workers that did start go on.
     pub fn start(self: &Arc<Self>, workers: usize, tx: &Sender<Batch>) -> io::Result<()> {
         for _ in 0..workers {
             let (shared, tx) = (Arc::clone(self), tx.clone());
-            let result = thread::Builder::new()
+            thread::Builder::new()
                 .name("rncdu-scan".to_owned())
-                .spawn(move || Worker::new(&shared, &tx).run());
-            if let Err(err) = result {
-                self.queue.close();
-                return Err(err);
-            }
+                .spawn(move || Worker::new(&shared, &tx).run())?;
         }
         Ok(())
     }
 
-    /// Adds workers for as long as they mostly wait for the disk and more of them help.
-    /// Disks and network filesystems answer many requests at once.
-    pub fn start_booster(self: &Arc<Self>, workers: usize, tx: Sender<Batch>) -> io::Result<()> {
+    /// For hard disks: starts with a few workers, because every additional one makes the
+    /// disk seek more. A real one keeps them waiting nearly all the time. If they get to
+    /// use the CPU, the data comes from the cache or from a fast disk that only claims to
+    /// be a hard disk, as many virtual ones do, and the other workers join in.
+    pub fn start_careful(self: &Arc<Self>, cpus: usize, tx: Sender<Batch>) -> io::Result<()> {
+        let few = cpus.min(HARD_DISK_WORKERS);
+        self.start(few, &tx)?;
+        if few == cpus {
+            return Ok(());
+        }
         let shared = Arc::clone(self);
-        let result = thread::Builder::new()
-            .name("rncdu-boost".to_owned())
-            .spawn(move || shared.boost(workers, &tx));
-        result.map(drop).inspect_err(|_| self.queue.close())
-    }
-
-    fn boost(self: &Arc<Self>, cpus: usize, tx: &Sender<Batch>) {
-        let mut workers = cpus;
-        let mut before = (Instant::now(), platform::cpu_time(), 0);
-        while workers < MAX_WORKERS && !self.queue.wait_for_end(BOOST_CHECK) {
-            let now = (
-                Instant::now(),
-                platform::cpu_time(),
-                self.found.load(Ordering::Relaxed),
-            );
-            let time = now.0.duration_since(before.0);
-            let used = now.1.saturating_sub(before.1);
-            before = now;
-            // Not if they wait for work or for the receiver instead.
-            let is_waiting =
-                used < time.mul_f64(cpus as f64 / 2.0) && !self.queue.is_wanted() && !tx.is_full();
-            if is_waiting {
-                let more = workers.min(MAX_WORKERS - workers);
-                // The ones that are there already can do it, too.
-                if self.start(more, tx).is_err() {
+        let watch = move || {
+            let start = (Instant::now(), platform::cpu_time());
+            while !shared.queue.wait_for_end(CPU_CHECK) {
+                let used = platform::cpu_time().saturating_sub(start.1);
+                if used > CPU_BURST + start.0.elapsed() / 3 {
+                    // If that fails, it only takes longer.
+                    let _ = shared.start(cpus - few, &tx);
                     return;
                 }
-                workers += more;
             }
-        }
+        };
+        thread::Builder::new()
+            .name("rncdu-watch".to_owned())
+            .spawn(watch)?;
+        Ok(())
     }
 }
 
@@ -102,6 +92,14 @@ struct Todo {
     depth: usize,
     /// Where the name starts in `Worker::names`. It ends where the next one starts.
     name: usize,
+    ticket: Ticket,
+    dev: u64,
+}
+
+/// A directory inside the one that is being read.
+struct Found {
+    ino: u64,
+    name: Range<usize>,
     ticket: Ticket,
     dev: u64,
 }
@@ -119,6 +117,8 @@ struct Worker<'a> {
     depth: usize,
     todo: Vec<Todo>,
     names: Vec<u8>,
+    found: Vec<Found>,
+    found_names: Vec<u8>,
     tickets: Range<u64>,
     batch: Batch,
     delivered: Instant,
@@ -135,6 +135,8 @@ impl<'a> Worker<'a> {
             depth: 0,
             todo: Vec::new(),
             names: Vec::new(),
+            found: Vec::new(),
+            found_names: Vec::new(),
             tickets: 0..0,
             batch: Batch::default(),
             delivered: Instant::now(),
@@ -198,13 +200,14 @@ impl<'a> Worker<'a> {
             let is_open = meta.kind == Kind::Dir && !meta.flags.is_uncounted();
             let ticket_inside = is_open.then(|| self.ticket());
             if let Some(ticket) = ticket_inside {
-                self.todo.push(Todo {
-                    depth: self.depth,
-                    name: self.names.len(),
+                let start = self.found_names.len();
+                self.found_names.extend_from_slice(name);
+                self.found.push(Found {
+                    ino: meta.ino,
+                    name: start..self.found_names.len(),
                     ticket,
                     dev: meta.dev,
                 });
-                self.names.extend_from_slice(name);
             }
             self.batch.names.extend_from_slice(name);
             self.batch.entries.push(Entry {
@@ -228,6 +231,7 @@ impl<'a> Worker<'a> {
             return ControlFlow::Break(());
         }
         self.finish_part(ticket, result.err(), true);
+        self.plan();
 
         if self.todo.len() > 1 && shared.queue.is_wanted() {
             // Others may only start inside directories that the receiver knows.
@@ -237,6 +241,23 @@ impl<'a> Worker<'a> {
             self.deliver()?;
         }
         ControlFlow::Continue(())
+    }
+
+    /// Queues the directories that were just found. Those with a low inode number come
+    /// first: that is close to the order on the disk, so a hard disk has to seek less and
+    /// read-ahead pays off.
+    fn plan(&mut self) {
+        self.found.sort_unstable_by_key(|found| Reverse(found.ino));
+        for found in self.found.drain(..) {
+            self.todo.push(Todo {
+                depth: self.depth,
+                name: self.names.len(),
+                ticket: found.ticket,
+                dev: found.dev,
+            });
+            self.names.extend_from_slice(&self.found_names[found.name]);
+        }
+        self.found_names.clear();
     }
 
     /// Gives the older half of the work away. It is higher up, so there is more to it.
@@ -305,8 +326,6 @@ impl<'a> Worker<'a> {
         next.entries.clear();
         next.parts.clear();
         let batch = std::mem::replace(&mut self.batch, next);
-        let found = batch.entries.len() as u64;
-        self.shared.found.fetch_add(found, Ordering::Relaxed);
         match self.tx.send(batch) {
             Ok(()) => ControlFlow::Continue(()),
             Err(_) => ControlFlow::Break(()),
@@ -338,5 +357,52 @@ impl Shared {
             meta.flags = Flags::KERNFS;
         }
         meta
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::scan::{Ingest, ScanOptions};
+    use crate::tree::Tree;
+    use crossbeam_channel::bounded;
+    use std::fs;
+
+    #[test]
+    fn a_careful_start_finds_everything() {
+        let tmp = tempfile::tempdir().unwrap();
+        for n in 0..300 {
+            let dir = tmp.path().join(format!("{}/{}/{n}", n % 3, n % 20));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("file"), "").unwrap();
+        }
+        let root = platform::stat(tmp.path()).unwrap();
+        for cpus in [1, 4, 5, 32] {
+            let (tx, batches) = bounded(2);
+            let (_used_tx, used) = bounded(2);
+            let shared = Arc::new(Shared {
+                settings: Settings {
+                    options: Arc::new(ScanOptions::default()),
+                    root_dev: root.dev,
+                },
+                skip: None,
+                next_ticket: AtomicU64::new(1),
+                queue: Queue::new(Job {
+                    path: tmp.path().to_owned(),
+                    ticket: Ticket::ROOT,
+                    dev: root.dev,
+                }),
+                used,
+            });
+            shared.start_careful(cpus, tx).unwrap();
+            let mut tree = Tree::new(b"root", &root).unwrap();
+            let mut ingest = Ingest::new(tree.root());
+            for batch in &batches {
+                ingest.apply(&mut tree, &batch).unwrap();
+            }
+            let items = tree.dir(tree.root()).unwrap().items;
+            assert_eq!(items, 3 + 60 + 300 + 300, "{cpus} CPUs");
+        }
     }
 }

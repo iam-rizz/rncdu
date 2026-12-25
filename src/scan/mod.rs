@@ -25,7 +25,7 @@ use worker::{Job, Shared};
 
 /// Batches waiting for the receiver before workers pause. Reused batches keep their
 /// memory, up to 100 KiB each, so this also limits how much that adds up to.
-const BACKLOG: usize = 64;
+const BACKLOG: usize = 32;
 
 /// Identifies a directory whose contents are still to come.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -37,7 +37,8 @@ impl Ticket {
 
 #[derive(Default)]
 pub struct ScanOptions {
-    /// `None` starts one worker for each CPU, and more if they mostly wait for the disk.
+    /// `None` starts one worker for each CPU, or only a few if they would mostly wait for a
+    /// hard disk.
     pub threads: Option<NonZeroUsize>,
     pub one_file_system: bool,
     pub include_kernfs: bool,
@@ -154,21 +155,19 @@ fn launch(
         skip,
         used,
         next_ticket: AtomicU64::new(1),
-        found: AtomicU64::new(0),
         queue: Queue::new(Job {
             path: root_path.clone(),
             ticket: Ticket::ROOT,
             dev: root.dev,
         }),
     });
-    match settings.options.threads {
-        Some(threads) => shared.start(threads.get(), &tx)?,
-        None => {
-            let cpus = thread::available_parallelism().map_or(1, NonZeroUsize::get);
-            shared.start(cpus, &tx)?;
-            shared.start_booster(cpus, tx)?;
-        }
-    }
+    let cpus = || thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let started = match settings.options.threads {
+        Some(threads) => shared.start(threads.get(), &tx),
+        None if platform::is_hard_disk(&root_path, root.dev) => shared.start_careful(cpus(), tx),
+        None => shared.start(cpus(), &tx),
+    };
+    started.inspect_err(|_| shared.queue.close())?;
     Ok(Scan {
         root_path,
         root,
@@ -178,7 +177,7 @@ fn launch(
     })
 }
 
-/// Scans `path` to completion. `progress` runs after every message.
+/// Scans `path` to completion. `progress` runs after every batch.
 pub fn scan_to_tree(
     path: &Path,
     options: ScanOptions,

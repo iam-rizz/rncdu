@@ -23,8 +23,9 @@ writes the same export files.
   Links are never followed, and other filesystems and mount points stay untouched.
 - **Start anywhere.** Go above the directory you started in, and only what is new gets
   scanned.
-- **Parallel by default.** One worker per CPU reads directories. Half a million files
-  take about 0.12 seconds once the disk cache is warm.
+- **Fast by default.** One worker per CPU reads directories. Half a million files take
+  less than 0.1 seconds once the disk cache is warm. Hard disks get fewer workers, so
+  that they seek less.
 - **Totals you can trust.** The test suite checks the results against `du` and `ncdu`.
   Hardlinks count once per directory.
 - **Works with ncdu.** Scan on a server with either tool, then open the result with the
@@ -165,7 +166,7 @@ off.
 | `-x`, `--one-file-system` | Stay on the filesystem of the scanned directory |
 | `--exclude <PATTERN>` | Leave out matching items; can be repeated |
 | `--include-kernfs` | Include `/proc`, `/sys` and other kernel filesystems |
-| `-t`, `--threads <N>` | Number of scan threads, one per CPU by default |
+| `-t`, `--threads <N>` | Number of scan threads, by default one per CPU, and fewer on hard disks |
 | `-o <FILE>` | Export to a file, or to standard output with `-` |
 | `-f <FILE>` | Import a file, or standard input with `-` |
 | `--apparent-size` | Start with apparent sizes instead of disk usage |
@@ -195,16 +196,20 @@ In what both can do, these are the differences:
 - rncdu leaves out kernel filesystems by default. ncdu includes them.
 - rncdu needs almost twice the memory per item.
 
-With the same number of threads, ncdu is slightly faster:
+Time from the start until the complete list is on the screen:
 
-| Directory | Items | rncdu | ncdu 2.9.2 | rncdu memory | ncdu memory |
-|---|---:|---:|---:|---:|---:|
-| `/usr` | 507,640 | 124 ms | 117 ms | 50.5 MiB | 26.0 MiB |
-| `/home` | 988,196 | 360 ms | 321 ms | 93.8 MiB | 54.1 MiB |
+| Directory | Items | rncdu | ncdu 2.9.2 | `ncdu -t 12` |
+|---|---:|---:|---:|---:|
+| `/usr` | 507,640 | 67 ms | 500 ms | 74 ms |
+| `/home` | 1,020,713 | 169 ms | 1,199 ms | 194 ms |
 
-<sub>Median of 20 runs of scan and export with 12 threads and a warm cache, on an Intel
-Core i5-11500 with btrfs. rncdu is the static musl build. Reproduce it with
-`scripts/bench.py`.</sub>
+<sub>Median of 7 runs with a warm cache, on an Intel Core i5-11500 (12 threads) with
+btrfs on an NVMe drive. rncdu is the static musl build. `scripts/bench.py` compares scan
+and export with the same number of threads.</sub>
+
+The first scan after a restart has to read from the disk and takes much longer, with
+either program. Run both twice before you compare them, or the one that starts first
+looks slow.
 
 ## Limitations
 

@@ -7,6 +7,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+- Scans are faster. With a warm cache, the complete list appears about 20% sooner than in
+  0.3.0.
+- Directories are read in the order of their inode numbers. Without a cache, a scan of an
+  ext4 filesystem needs about a third of the disk reads it needed before.
+- On hard disks, a scan starts with four threads instead of one per CPU, so that the disk
+  seeks less. The other threads join in if the data is cached or the disk turns out to be
+  fast. `--threads` still sets a fixed number.
+
 ## [0.3.0] - 2026-12-25
 
 rncdu can now delete files, and go above the directory it was started in.

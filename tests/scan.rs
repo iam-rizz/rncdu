@@ -91,7 +91,7 @@ fn non_utf8_names_survive() {
 }
 
 #[test]
-fn directories_larger_than_one_chunk_arrive_completely() {
+fn directories_larger_than_one_batch_arrive_completely() {
     let tmp = tempfile::tempdir().unwrap();
     for n in 0..2500 {
         if n % 2 == 0 {
@@ -137,7 +137,7 @@ fn unreadable_directories_are_flagged() {
     assert_eq!(tree.error_code(find_id(&tree, "a/locked")), Some(13));
 }
 
-/// Messages are reused, so nothing of one directory may show up in another.
+/// Batches are reused, so nothing of one directory may show up in another.
 #[test]
 fn directories_do_not_leak_into_each_other() {
     let tmp = tempfile::tempdir().unwrap();
@@ -221,6 +221,31 @@ fn one_thread_gives_the_same_result() {
         ..ScanOptions::default()
     };
     assert_same(&scan(tmp.path()), &scan_with(tmp.path(), options));
+}
+
+/// Workers take over directories from each other at every depth.
+#[test]
+fn many_threads_give_the_same_result() {
+    fn fill(dir: &Path, depth: usize) {
+        fs::write(dir.join("file"), vec![1; depth * 1000]).unwrap();
+        for n in 0..if depth == 0 { 0 } else { 3 } {
+            let dir = dir.join(format!("{depth}-{n}"));
+            fs::create_dir(&dir).unwrap();
+            fill(&dir, depth - 1);
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    fill(tmp.path(), 6);
+    let expected = scan(tmp.path());
+    // 3 + 9 + ... + 729 directories, and a file in each and in the first one.
+    assert_eq!(expected.dir(expected.root()).unwrap().items, 1092 * 2 + 1);
+    for threads in [1, 2, 3, 12, 50] {
+        let options = ScanOptions {
+            threads: NonZeroUsize::new(threads),
+            ..ScanOptions::default()
+        };
+        assert_same(&expected, &scan_with(tmp.path(), options));
+    }
 }
 
 /// /dev normally holds two mounts: shm (tmpfs) and pts (a kernel filesystem).
