@@ -23,7 +23,7 @@ pub struct Cli {
     #[arg(long)]
     pub include_kernfs: bool,
 
-    /// Number of scan threads [default: one per CPU]
+    /// Number of scan threads [default: one per CPU, more on slow disks]
     #[arg(short, long, value_name = "N")]
     pub threads: Option<NonZeroUsize>,
 

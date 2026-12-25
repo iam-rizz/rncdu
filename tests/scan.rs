@@ -157,7 +157,7 @@ fn directories_do_not_leak_into_each_other() {
         scan_with(
             tmp.path(),
             ScanOptions {
-                threads,
+                threads: Some(threads),
                 ..ScanOptions::default()
             },
         )
@@ -217,7 +217,7 @@ fn one_thread_gives_the_same_result() {
         .unwrap();
     }
     let options = ScanOptions {
-        threads: NonZeroUsize::MIN,
+        threads: Some(NonZeroUsize::MIN),
         ..ScanOptions::default()
     };
     assert_same(&scan(tmp.path()), &scan_with(tmp.path(), options));

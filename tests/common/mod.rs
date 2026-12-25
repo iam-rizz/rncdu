@@ -28,8 +28,8 @@ pub fn scan_with_settings(path: &Path, options: ScanOptions) -> (Tree, Settings)
     let name = scan.root_path.as_os_str().as_encoded_bytes();
     let mut tree = Tree::new(name, &scan.root).unwrap();
     let mut ingest = Ingest::new(tree.root());
-    for listing in &scan.listings {
-        ingest.apply(&mut tree, &listing).unwrap();
+    for batch in &scan.batches {
+        ingest.apply(&mut tree, &batch).unwrap();
     }
     (tree, scan.settings().clone())
 }
@@ -39,8 +39,8 @@ pub fn rescan(tree: &mut Tree, dir: NodeId, settings: &Settings) {
     let scan = scan::rescan(Path::new(&name_to_os(&path)), settings).unwrap();
     tree.clear(dir, &scan.root);
     let mut ingest = Ingest::new(dir);
-    for listing in &scan.listings {
-        ingest.apply(tree, &listing).unwrap();
+    for batch in &scan.batches {
+        ingest.apply(tree, &batch).unwrap();
     }
 }
 
@@ -50,8 +50,8 @@ pub fn grow(tree: &mut Tree, settings: &Settings) -> NodeId {
     let scan = scan::scan_above(Path::new(&name_to_os(&path)), settings).unwrap();
     let old = tree.add_above(&scan.root).unwrap().unwrap();
     let mut ingest = Ingest::new(tree.root());
-    for listing in &scan.listings {
-        ingest.apply(tree, &listing).unwrap();
+    for batch in &scan.batches {
+        ingest.apply(tree, &batch).unwrap();
     }
     old
 }

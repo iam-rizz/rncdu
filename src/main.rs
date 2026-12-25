@@ -100,16 +100,12 @@ fn import(path: &Path) -> Result<Tree, String> {
 }
 
 fn options(cli: &Cli) -> Result<ScanOptions, Box<dyn Error>> {
-    let mut options = ScanOptions {
+    Ok(ScanOptions {
+        threads: cli.threads,
         one_file_system: cli.one_file_system,
         include_kernfs: cli.include_kernfs,
         exclude: Exclude::new(&cli.exclude)?,
-        ..ScanOptions::default()
-    };
-    if let Some(threads) = cli.threads {
-        options.threads = threads;
-    }
-    Ok(options)
+    })
 }
 
 fn scan(cli: &Cli) -> Result<Tree, Box<dyn Error>> {

@@ -1,16 +1,17 @@
 //! Parallel directory scan.
 //!
-//! Workers read directories and send `Listing`s through a bounded channel. The
-//! receiver owns the tree and applies them with `Ingest`.
+//! Workers read directories and send what they find through a bounded channel. The
+//! receiver owns the tree and applies it with `Ingest`.
 
 mod ingest;
 mod queue;
+mod worker;
 
 pub use ingest::Ingest;
 
 use crate::exclude::Exclude;
 use crate::platform::{self, DirBuffer};
-use crate::tree::{Flags, Kind, Meta, Tree, TreeError};
+use crate::tree::{Kind, Meta, Tree, TreeError};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use queue::Queue;
 use std::io;
@@ -18,13 +19,12 @@ use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::thread;
+use worker::{Job, Shared};
 
-/// Entries per message. Keeps huge directories from arriving as one lump.
-const CHUNK: usize = 1024;
-/// Messages waiting for the receiver before workers pause. Reused messages keep
-/// their memory, up to 100 KiB each, so this also limits how much that adds up to.
+/// Batches waiting for the receiver before workers pause. Reused batches keep their
+/// memory, up to 100 KiB each, so this also limits how much that adds up to.
 const BACKLOG: usize = 64;
 
 /// Identifies a directory whose contents are still to come.
@@ -35,22 +35,13 @@ impl Ticket {
     const ROOT: Ticket = Ticket(0);
 }
 
+#[derive(Default)]
 pub struct ScanOptions {
-    pub threads: NonZeroUsize,
+    /// `None` starts one worker for each CPU, and more if they mostly wait for the disk.
+    pub threads: Option<NonZeroUsize>,
     pub one_file_system: bool,
     pub include_kernfs: bool,
     pub exclude: Exclude,
-}
-
-impl Default for ScanOptions {
-    fn default() -> Self {
-        ScanOptions {
-            threads: thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
-            one_file_system: false,
-            include_kernfs: false,
-            exclude: Exclude::default(),
-        }
-    }
 }
 
 struct Entry {
@@ -60,56 +51,23 @@ struct Entry {
     ticket: Option<Ticket>,
 }
 
-/// Part of the contents of one directory.
-pub struct Listing {
-    dir: Ticket,
+/// The contents of some directories, or parts of them.
+#[derive(Default)]
+pub struct Batch {
     /// All names back to back, to avoid one allocation per entry.
     names: Vec<u8>,
     entries: Vec<Entry>,
+    parts: Vec<Part>,
+}
+
+/// Entries of one directory: those after the part before.
+struct Part {
+    dir: Ticket,
+    entries_end: usize,
     /// Set if the directory could not be read completely.
     error: Option<io::Error>,
+    /// Nothing else follows for this directory.
     last: bool,
-}
-
-impl Listing {
-    /// An empty listing for `dir` that takes over the memory of `used`.
-    fn reuse(used: Option<Listing>, dir: Ticket) -> Self {
-        let (mut names, mut entries) = used.map_or_else(Default::default, |l| (l.names, l.entries));
-        names.clear();
-        entries.clear();
-        Listing {
-            dir,
-            names,
-            entries,
-            error: None,
-            last: false,
-        }
-    }
-
-    fn push(&mut self, name: &[u8], meta: Meta, ticket: Option<Ticket>) {
-        self.names.extend_from_slice(name);
-        self.entries.push(Entry {
-            name_end: self.names.len(),
-            meta,
-            ticket,
-        });
-    }
-}
-
-struct Job {
-    path: PathBuf,
-    ticket: Ticket,
-    dev: u64,
-}
-
-struct Shared {
-    settings: Settings,
-    /// An entry of the first directory that is left out.
-    skip: Option<Vec<u8>>,
-    next_ticket: AtomicU64,
-    queue: Queue<Job>,
-    /// Listings the receiver is done with.
-    used: Receiver<Listing>,
 }
 
 /// Everything a later scan of one of the directories needs to give the same results.
@@ -126,8 +84,8 @@ pub struct Scan {
     pub root_path: PathBuf,
     pub root: Meta,
     /// Disconnects when the scan is complete.
-    pub listings: Receiver<Listing>,
-    used: Sender<Listing>,
+    pub batches: Receiver<Batch>,
+    used: Sender<Batch>,
     settings: Settings,
 }
 
@@ -136,10 +94,10 @@ impl Scan {
         &self.settings
     }
 
-    /// Hands an applied listing back, so that its memory can be used again.
-    pub fn recycle(&self, listing: Listing) {
+    /// Hands an applied batch back, so that its memory can be used again.
+    pub fn recycle(&self, batch: Batch) {
         // When enough are waiting already, this one is simply freed.
-        let _ = self.used.try_send(listing);
+        let _ = self.used.try_send(batch);
     }
 }
 
@@ -189,31 +147,32 @@ fn launch(
         ControlFlow::Break(())
     })?;
 
-    let (tx, listings) = bounded(BACKLOG);
+    let (tx, batches) = bounded(BACKLOG);
     let (used_tx, used) = bounded(BACKLOG);
-    let threads = settings.options.threads.get();
     let shared = Arc::new(Shared {
         settings: settings.clone(),
         skip,
         used,
         next_ticket: AtomicU64::new(1),
+        found: AtomicU64::new(0),
         queue: Queue::new(Job {
             path: root_path.clone(),
             ticket: Ticket::ROOT,
             dev: root.dev,
         }),
     });
-    for n in 0..threads {
-        let shared = Arc::clone(&shared);
-        let tx = tx.clone();
-        thread::Builder::new()
-            .name(format!("rncdu-scan-{n}"))
-            .spawn(move || shared.work(&tx))?;
+    match settings.options.threads {
+        Some(threads) => shared.start(threads.get(), &tx)?,
+        None => {
+            let cpus = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+            shared.start(cpus, &tx)?;
+            shared.start_booster(cpus, tx)?;
+        }
     }
     Ok(Scan {
         root_path,
         root,
-        listings,
+        batches,
         used: used_tx,
         settings,
     })
@@ -228,9 +187,9 @@ pub fn scan_to_tree(
     let scan = start(path, options)?;
     let mut tree = Tree::new(&platform::path_to_bytes(&scan.root_path), &scan.root)?;
     let mut ingest = Ingest::new(tree.root());
-    for listing in &scan.listings {
-        ingest.apply(&mut tree, &listing)?;
-        scan.recycle(listing);
+    for batch in &scan.batches {
+        ingest.apply(&mut tree, &batch)?;
+        scan.recycle(batch);
         progress(&tree);
     }
     Ok(tree)
@@ -262,109 +221,5 @@ impl From<io::Error> for ScanError {
 impl From<TreeError> for ScanError {
     fn from(err: TreeError) -> Self {
         ScanError::Tree(err)
-    }
-}
-
-impl Shared {
-    fn work(&self, tx: &Sender<Listing>) {
-        let mut buffer = DirBuffer::default();
-        let mut jobs = Vec::new();
-        while let Some(job) = self.queue.next() {
-            if self.list(&job, &mut buffer, &mut jobs, tx).is_break() {
-                self.queue.close();
-            }
-        }
-    }
-
-    /// Lists one directory. `buffer` and `jobs` are only passed in to be reused;
-    /// `jobs` is empty before and, unless the scan was stopped, after.
-    fn list(
-        &self,
-        job: &Job,
-        buffer: &mut DirBuffer,
-        jobs: &mut Vec<Job>,
-        tx: &Sender<Listing>,
-    ) -> ControlFlow<()> {
-        let blank = || Listing::reuse(self.used.try_recv().ok(), job.ticket);
-        let mut listing = blank();
-        let mut closed = false;
-        let skip = self.skip.as_deref().filter(|_| job.ticket == Ticket::ROOT);
-
-        let result = platform::read_dir(&job.path, buffer, |name, meta| {
-            if skip == Some(name) {
-                return ControlFlow::Continue(());
-            }
-            let meta = self.classify(job, name, meta);
-            let descend = meta.kind == Kind::Dir && !meta.flags.is_uncounted();
-            let ticket = descend.then(|| Ticket(self.next_ticket.fetch_add(1, Ordering::Relaxed)));
-            if let Some(ticket) = ticket {
-                let path = job.path.join(platform::name_to_os(name));
-                jobs.push(Job {
-                    path,
-                    ticket,
-                    dev: meta.dev,
-                });
-            }
-            listing.push(name, meta, ticket);
-
-            if listing.entries.len() == CHUNK {
-                let full = std::mem::replace(&mut listing, blank());
-                closed = self.deliver(full, jobs, tx).is_break();
-            }
-            if closed {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        });
-        if closed {
-            return ControlFlow::Break(());
-        }
-        listing.error = result.err();
-        listing.last = true;
-        self.deliver(listing, jobs, tx)
-    }
-
-    /// Sends the listing before queueing its subdirectories, so that a directory
-    /// always reaches the tree before its contents do.
-    fn deliver(
-        &self,
-        listing: Listing,
-        jobs: &mut Vec<Job>,
-        tx: &Sender<Listing>,
-    ) -> ControlFlow<()> {
-        if tx.send(listing).is_err() {
-            return ControlFlow::Break(());
-        }
-        self.queue.extend(jobs);
-        ControlFlow::Continue(())
-    }
-
-    fn classify(&self, job: &Job, name: &[u8], meta: io::Result<Meta>) -> Meta {
-        let mut meta = meta.unwrap_or_else(|_| {
-            let mut meta = Meta::new(Kind::File);
-            meta.flags.insert(Flags::READ_ERROR);
-            meta
-        });
-        let Settings { options, root_dev } = &self.settings;
-        let is_dir = meta.kind == Kind::Dir;
-        let name = platform::name_to_os(name);
-        let known = !meta.flags.contains(Flags::READ_ERROR);
-
-        if options
-            .exclude
-            .is_match(&job.path, Path::new(&name), is_dir)
-        {
-            meta.flags = Flags::EXCLUDED;
-        } else if options.one_file_system && known && meta.dev != *root_dev {
-            meta.flags = Flags::OTHER_FS;
-        } else if is_dir
-            && !options.include_kernfs
-            && meta.dev != job.dev
-            && platform::is_kernfs(&job.path.join(&name))
-        {
-            meta.flags = Flags::KERNFS;
-        }
-        meta
     }
 }

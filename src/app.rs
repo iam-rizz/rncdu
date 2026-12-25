@@ -4,7 +4,7 @@
 use crate::delete::{self, Deletion, Outcome, Reason, Target, Update};
 use crate::format::{count, items, reason, size};
 use crate::platform::name_to_os;
-use crate::scan::{self, Ingest, Listing, Scan, Settings};
+use crate::scan::{self, Batch, Ingest, Scan, Settings};
 use crate::tree::{NodeId, Tree, TreeError};
 use crate::ui::theme::{Theme, ThemeName};
 use crate::ui::{Action, Look, Progress, Ui};
@@ -130,9 +130,9 @@ impl App {
 
             // Ends as soon as there is something to draw.
             loop {
-                let (listings, tick) = match &self.scan {
+                let (batches, tick) = match &self.scan {
                     Some(running) => (
-                        running.scan.listings.clone(),
+                        running.scan.batches.clone(),
                         after(next_frame.saturating_duration_since(Instant::now())),
                     ),
                     None => (never(), never()),
@@ -167,9 +167,9 @@ impl App {
                         break;
                     }
                     recv(tick) -> _ => break,
-                    recv(listings) -> listing => {
-                        let more = match listing {
-                            Ok(listing) => self.ingest(listing),
+                    recv(batches) -> batch => {
+                        let more = match batch {
+                            Ok(batch) => self.ingest(batch),
                             Err(_) => Ok(false),
                         };
                         if let Err(err) = &more {
@@ -218,19 +218,19 @@ impl App {
     }
 
     /// Adds results of the scan for a short while. Returns false once it is complete.
-    fn ingest(&mut self, mut listing: Listing) -> Result<bool, TreeError> {
+    fn ingest(&mut self, mut batch: Batch) -> Result<bool, TreeError> {
         let Some(running) = &mut self.scan else {
             return Ok(false);
         };
         let start = Instant::now();
         loop {
-            running.dir = running.ingest.apply(&mut self.tree, &listing)?;
-            running.scan.recycle(listing);
+            running.dir = running.ingest.apply(&mut self.tree, &batch)?;
+            running.scan.recycle(batch);
             self.changed = true;
             if start.elapsed() >= SCAN_BUDGET {
                 return Ok(true);
             }
-            listing = match running.scan.listings.try_recv() {
+            batch = match running.scan.batches.try_recv() {
                 Ok(next) => next,
                 Err(err) => return Ok(err.is_empty()),
             };

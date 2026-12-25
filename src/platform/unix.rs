@@ -8,6 +8,7 @@ use std::ops::ControlFlow;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::time::Duration;
 
 /// Longest path handed to the kernel in one call. PATH_MAX is 4096 on Linux but
 /// only 1024 on macOS, both including the trailing NUL.
@@ -31,6 +32,12 @@ pub fn name_to_os(name: &[u8]) -> Cow<'_, OsStr> {
 
 pub fn path_to_bytes(path: &Path) -> Cow<'_, [u8]> {
     Cow::Borrowed(path.as_os_str().as_bytes())
+}
+
+/// CPU time that all threads of this program have used together.
+pub fn cpu_time() -> Duration {
+    let time = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+    Duration::try_from(time).unwrap_or_default()
 }
 
 /// Metadata of `path` itself. Symlinks are not followed.

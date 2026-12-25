@@ -1,24 +1,33 @@
-use std::ops::Deref;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
-/// Work queue that ends by itself: once it is empty and no worker holds a job,
-/// nothing can add more work. Last in, first out, which keeps it short.
+/// Work that is up for grabs. Workers keep most of their work to themselves and only put
+/// some of it here when others have nothing to do.
+///
+/// The queue ends by itself: once it is empty and no worker is busy, nothing can add more
+/// work.
 pub struct Queue<T> {
     state: Mutex<State<T>>,
+    /// There is a job, or the end.
     changed: Condvar,
+    ended: Condvar,
+    /// How many workers wait for a job that is not there yet.
+    wanted: AtomicUsize,
 }
 
 struct State<T> {
     jobs: Vec<T>,
-    active: usize,
+    busy: usize,
     waiting: usize,
-    closed: bool,
+    ended: bool,
 }
 
-/// A job in progress. Dropping it, even during a panic, marks the job as done.
-pub struct Active<'a, T> {
+/// A worker that takes part. It counts as busy until it waits or is dropped, even during
+/// a panic.
+pub struct Member<'a, T> {
     queue: &'a Queue<T>,
-    job: T,
+    busy: bool,
 }
 
 impl<T> Queue<T> {
@@ -26,56 +35,65 @@ impl<T> Queue<T> {
         Queue {
             state: Mutex::new(State {
                 jobs: vec![first],
-                active: 0,
+                busy: 0,
                 waiting: 0,
-                closed: false,
+                ended: false,
             }),
             changed: Condvar::new(),
+            ended: Condvar::new(),
+            wanted: AtomicUsize::new(0),
         }
     }
 
-    /// Waits for a job. Returns `None` when all work is done or the queue is closed.
-    pub fn next(&self) -> Option<Active<'_, T>> {
-        let mut state = self.lock();
-        loop {
-            if state.closed {
-                return None;
-            }
-            if let Some(job) = state.jobs.pop() {
-                state.active += 1;
-                return Some(Active { queue: self, job });
-            }
-            if state.active == 0 {
-                return None;
-            }
-            state.waiting += 1;
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-            state.waiting -= 1;
+    pub fn join(&self) -> Member<'_, T> {
+        self.lock().busy += 1;
+        Member {
+            queue: self,
+            busy: true,
         }
     }
 
-    /// Moves all of `jobs` into the queue.
-    pub fn extend(&self, jobs: &mut Vec<T>) {
-        if jobs.is_empty() {
-            return;
-        }
+    /// Whether `share` would help another worker. Cheap enough to ask all the time.
+    pub fn is_wanted(&self) -> bool {
+        self.wanted.load(Ordering::Relaxed) > 0
+    }
+
+    /// Gives jobs to other workers.
+    pub fn share(&self, jobs: impl Iterator<Item = T>) {
         let mut state = self.lock();
-        // Wake only as many workers as there is work for. Waking all of them for
-        // every directory costs more than reading a small directory.
-        let wake = state.waiting.min(jobs.len());
-        state.jobs.append(jobs);
+        let before = state.jobs.len();
+        state.jobs.extend(jobs);
+        // Wake only as many workers as there is work for.
+        let wake = state.waiting.min(state.jobs.len() - before);
+        self.update(&state);
         drop(state);
         for _ in 0..wake {
             self.changed.notify_one();
         }
     }
 
+    /// Ends all work, finished or not.
     pub fn close(&self) {
-        self.lock().closed = true;
+        self.end(self.lock());
+    }
+
+    /// Waits for the end, but not longer than `time`. Returns whether it is reached.
+    pub fn wait_for_end(&self, time: Duration) -> bool {
+        let state = self.lock();
+        let wait = self.ended.wait_timeout_while(state, time, |s| !s.ended);
+        wait.unwrap_or_else(PoisonError::into_inner).0.ended
+    }
+
+    fn end(&self, mut state: MutexGuard<'_, State<T>>) {
+        state.ended = true;
+        drop(state);
         self.changed.notify_all();
+        self.ended.notify_all();
+    }
+
+    fn update(&self, state: &State<T>) {
+        let wanted = state.waiting.saturating_sub(state.jobs.len());
+        self.wanted.store(wanted, Ordering::Relaxed);
     }
 
     fn lock(&self) -> MutexGuard<'_, State<T>> {
@@ -83,20 +101,130 @@ impl<T> Queue<T> {
     }
 }
 
-impl<T> Deref for Active<'_, T> {
-    type Target = T;
+impl<T> Member<'_, T> {
+    /// Takes a job if there is one right now.
+    pub fn take(&mut self) -> Option<T> {
+        let mut state = self.queue.lock();
+        if state.ended {
+            return None;
+        }
+        let job = state.jobs.pop();
+        self.queue.update(&state);
+        job
+    }
 
-    fn deref(&self) -> &T {
-        &self.job
+    /// Waits for a job. Everything this worker has found must be shared or delivered
+    /// before. Returns `None` at the end.
+    pub fn wait(&mut self) -> Option<T> {
+        self.busy = false;
+        let mut state = self.queue.lock();
+        state.busy -= 1;
+        if state.busy == 0 && state.jobs.is_empty() {
+            self.queue.end(state);
+            return None;
+        }
+        state.waiting += 1;
+        self.queue.update(&state);
+        loop {
+            if state.ended {
+                return None;
+            }
+            if let Some(job) = state.jobs.pop() {
+                state.waiting -= 1;
+                state.busy += 1;
+                self.busy = true;
+                self.queue.update(&state);
+                return Some(job);
+            }
+            state = self
+                .queue
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
     }
 }
 
-impl<T> Drop for Active<'_, T> {
+impl<T> Drop for Member<'_, T> {
     fn drop(&mut self) {
-        let mut state = self.queue.lock();
-        state.active -= 1;
-        if state.active == 0 && state.jobs.is_empty() {
-            self.queue.changed.notify_all();
+        if !self.busy {
+            return;
         }
+        let mut state = self.queue.lock();
+        state.busy -= 1;
+        if state.busy == 0 && state.jobs.is_empty() {
+            self.queue.end(state);
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    use std::thread;
+
+    /// Every job below `n` makes two smaller ones.
+    #[test]
+    fn everything_is_done_exactly_once() {
+        for workers in [1, 2, 8, 32] {
+            let queue = Queue::new(12_u32);
+            let done = AtomicU64::new(0);
+            thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        let mut member = queue.join();
+                        let mut own = Vec::new();
+                        while let Some(job) = member.take().or_else(|| member.wait()) {
+                            own.push(job);
+                            while let Some(job) = own.pop() {
+                                done.fetch_add(1, Ordering::Relaxed);
+                                if job > 0 {
+                                    own.extend([job - 1, job - 1]);
+                                }
+                                if queue.is_wanted() {
+                                    let half = own.len() / 2;
+                                    queue.share(own.drain(..half));
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            assert_eq!(done.into_inner(), (1 << 13) - 1, "{workers} workers");
+            assert!(queue.wait_for_end(Duration::ZERO));
+        }
+    }
+
+    #[test]
+    fn a_worker_that_panics_does_not_block_the_end() {
+        let queue = Queue::new(());
+        thread::scope(|scope| {
+            let panics = scope.spawn(|| {
+                let mut member = queue.join();
+                member.take().unwrap();
+                panic!("on purpose");
+            });
+            assert!(panics.join().is_err());
+            assert!(queue.join().wait().is_none());
+        });
+    }
+
+    #[test]
+    fn closing_wakes_everybody() {
+        let queue = Queue::new(());
+        let mut busy = queue.join();
+        assert!(busy.take().is_some());
+        thread::scope(|scope| {
+            let waiting = scope.spawn(|| queue.join().wait());
+            while !queue.is_wanted() {
+                thread::yield_now();
+            }
+            assert!(!queue.wait_for_end(Duration::from_millis(1)));
+            queue.close();
+            assert_eq!(waiting.join().unwrap(), None);
+        });
+        assert_eq!(busy.take(), None);
     }
 }

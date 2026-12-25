@@ -176,6 +176,62 @@ impl Moved {
     }
 }
 
+/// Items on their way into one directory.
+pub struct Additions<'a> {
+    tree: &'a mut Tree,
+    parent: u32,
+    /// Not part of any total yet.
+    items: u64,
+    disk: u64,
+    apparent: u64,
+}
+
+impl Additions<'_> {
+    pub fn add(&mut self, name: &[u8], meta: &Meta) -> Result<NodeId, TreeError> {
+        let mut meta = *meta;
+        // `mark_error` puts it back, and is the only one to do that.
+        let failed = meta.flags.take(Flags::READ_ERROR);
+        if meta.flags.is_uncounted() {
+            meta.disk = 0;
+            meta.apparent = 0;
+            meta.nlink = 1;
+        }
+        let linked = meta.kind != Kind::Dir && meta.nlink > 1 && meta.ino != 0;
+        if linked {
+            meta.flags.insert(Flags::HARDLINK);
+        }
+
+        let tree = &mut *self.tree;
+        let id = tree.push_node(self.parent, name, &meta)?;
+        tree.nodes[id.0 as usize].next_sibling = tree.nodes[self.parent as usize].first_child;
+        tree.nodes[self.parent as usize].first_child = id.0;
+
+        if meta.flags.is_uncounted() {
+            return Ok(id);
+        }
+        self.items += 1;
+        if linked {
+            tree.count_link(id.0, self.parent, &meta);
+        } else {
+            self.disk = self.disk.saturating_add(meta.disk);
+            self.apparent = self.apparent.saturating_add(meta.apparent);
+        }
+        if failed {
+            tree.mark_error(id, None);
+        }
+        Ok(id)
+    }
+}
+
+impl Drop for Additions<'_> {
+    fn drop(&mut self) {
+        if self.items > 0 {
+            self.tree.count_items(self.parent, self.items);
+            self.tree.grow(self.parent, NONE, self.disk, self.apparent);
+        }
+    }
+}
+
 pub struct Tree {
     nodes: Vec<Node>,
     dirs: Vec<DirData>,
@@ -232,36 +288,19 @@ impl Tree {
     /// Adds an item to `parent`, which must be a directory, and updates the totals
     /// of every directory above it.
     pub fn add(&mut self, parent: NodeId, name: &[u8], meta: &Meta) -> Result<NodeId, TreeError> {
-        let mut meta = *meta;
-        // `mark_error` puts it back, and is the only one to do that.
-        let failed = meta.flags.take(Flags::READ_ERROR);
-        if meta.flags.is_uncounted() {
-            meta.disk = 0;
-            meta.apparent = 0;
-            meta.nlink = 1;
-        }
-        let linked = meta.kind != Kind::Dir && meta.nlink > 1 && meta.ino != 0;
-        if linked {
-            meta.flags.insert(Flags::HARDLINK);
-        }
+        self.add_to(parent).add(name, meta)
+    }
 
-        let id = self.push_node(parent.0, name, &meta)?;
-        self.nodes[id.0 as usize].next_sibling = self.nodes[parent.0 as usize].first_child;
-        self.nodes[parent.0 as usize].first_child = id.0;
-
-        if meta.flags.is_uncounted() {
-            return Ok(id);
+    /// Adds several items to the same directory. That is faster than one by one, because
+    /// the totals of the directories above change only once, when the result is dropped.
+    pub fn add_to(&mut self, parent: NodeId) -> Additions<'_> {
+        Additions {
+            tree: self,
+            parent: parent.0,
+            items: 0,
+            disk: 0,
+            apparent: 0,
         }
-        self.count_item(parent.0);
-        if linked {
-            self.count_link(id.0, parent.0, &meta);
-        } else {
-            self.grow(parent.0, NONE, meta.disk, meta.apparent);
-        }
-        if failed {
-            self.mark_error(id, None);
-        }
-        Ok(id)
     }
 
     /// Flags `id` as unreadable and every directory above it as incomplete.
@@ -579,11 +618,11 @@ impl Tree {
         self.dir(NodeId(dir)).map_or(0, |d| d.dev)
     }
 
-    fn count_item(&mut self, mut cur: u32) {
+    fn count_items(&mut self, mut cur: u32, items: u64) {
         while cur != NONE {
             let node = &self.nodes[cur as usize];
             let data = &mut self.dirs[node.dir as usize];
-            data.items = data.items.saturating_add(1);
+            data.items = data.items.saturating_add(items);
             cur = node.parent;
         }
     }

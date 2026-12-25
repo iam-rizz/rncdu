@@ -1,41 +1,77 @@
-use super::{Listing, Ticket};
+use super::{Batch, Ticket};
 use crate::tree::{NodeId, Tree, TreeError};
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
-/// Applies listings to a tree, matching tickets to directories.
+/// Applies batches to a tree, matching tickets to directories.
 pub struct Ingest {
-    open: HashMap<Ticket, NodeId>,
+    open: HashMap<Ticket, NodeId, BuildHasherDefault<TicketHasher>>,
+    /// The directory of the last part.
+    dir: NodeId,
+}
+
+/// Tickets are numbers that this program has handed out in order, so spreading them out
+/// is enough.
+#[derive(Default)]
+struct TicketHasher(u64);
+
+impl Hasher for TicketHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(byte.into());
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        let product = (self.0 ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = product ^ (product >> 32);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
 impl Ingest {
     /// `dir` is the directory that is scanned. Nothing in it may be found again.
     pub fn new(dir: NodeId) -> Self {
         Ingest {
-            open: HashMap::from([(Ticket::ROOT, dir)]),
+            open: HashMap::from_iter([(Ticket::ROOT, dir)]),
+            dir,
         }
     }
 
-    /// Returns the directory that the listing belongs to.
-    pub fn apply(&mut self, tree: &mut Tree, listing: &Listing) -> Result<NodeId, TreeError> {
-        let Some(&dir) = self.open.get(&listing.dir) else {
-            debug_assert!(false, "listing for an unknown directory");
-            return Ok(tree.root());
-        };
-        let mut start = 0;
-        for entry in &listing.entries {
-            let name = &listing.names[start..entry.name_end];
-            start = entry.name_end;
-            let id = tree.add(dir, name, &entry.meta)?;
-            if let Some(ticket) = entry.ticket {
-                self.open.insert(ticket, id);
+    /// Returns the directory that was read last.
+    pub fn apply(&mut self, tree: &mut Tree, batch: &Batch) -> Result<NodeId, TreeError> {
+        let (mut entry_start, mut name_start) = (0, 0);
+        for part in &batch.parts {
+            let entries = &batch.entries[entry_start..part.entries_end];
+            entry_start = part.entries_end;
+            let known = if part.last {
+                self.open.remove(&part.dir)
+            } else {
+                self.open.get(&part.dir).copied()
+            };
+            let Some(dir) = known else {
+                debug_assert!(false, "contents of an unknown directory");
+                name_start = entries.last().map_or(name_start, |entry| entry.name_end);
+                continue;
+            };
+            let mut additions = tree.add_to(dir);
+            for entry in entries {
+                let name = &batch.names[name_start..entry.name_end];
+                name_start = entry.name_end;
+                let id = additions.add(name, &entry.meta)?;
+                if let Some(ticket) = entry.ticket {
+                    self.open.insert(ticket, id);
+                }
             }
+            drop(additions);
+            if let Some(err) = &part.error {
+                tree.mark_error(dir, err.raw_os_error());
+            }
+            self.dir = dir;
         }
-        if let Some(err) = &listing.error {
-            tree.mark_error(dir, err.raw_os_error());
-        }
-        if listing.last {
-            self.open.remove(&listing.dir);
-        }
-        Ok(dir)
+        Ok(self.dir)
     }
 }
